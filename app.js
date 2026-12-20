@@ -9,13 +9,51 @@
   // 内置知识库（来自 kb/*.js，加载失败时降级为空数组）
   function pairName(p) { return (p.a || '') + '·' + (p.b || ''); }
   function entryKey(type, x) { return type === 'pairs' ? pairName(x) : (x.name || x.term); }
-  function mergeKB(groups) {
+  function normalizedEntryKey(type, x) {
+    var key = String(entryKey(type, x) || '').trim();
+    if (type === 'pairs') return key.split('·').sort().join('·');
+    return key;
+  }
+  function mergeTextValues(a, b, separator) {
+    var parts = String(a || '').split(separator).map(function (x) { return x.trim(); }).filter(Boolean);
+    String(b || '').split(separator).forEach(function (x) {
+      x = x.trim();
+      if (x && parts.indexOf(x) < 0) parts.push(x);
+    });
+    return parts.join(separator === '、' ? '、' : '；');
+  }
+  function mergeEntry(oldEntry, newEntry) {
+    var out = {};
+    Object.keys(oldEntry).forEach(function (k) { out[k] = oldEntry[k]; });
+    Object.keys(newEntry).forEach(function (k) {
+      var incoming = newEntry[k], current = out[k];
+      if (k === 'syndromes' && Array.isArray(incoming)) {
+        var merged = Array.isArray(current) ? current.slice() : [];
+        incoming.forEach(function (s) {
+          var found = -1;
+          merged.forEach(function (old, i) { if (old.name === s.name) found = i; });
+          if (found >= 0) merged[found] = mergeEntry(merged[found], s);
+          else merged.push(s);
+        });
+        out[k] = merged;
+      } else if ((k === 'alias' || k === 'source') && current && incoming) {
+        out[k] = mergeTextValues(current, incoming, k === 'alias' ? '、' : '；');
+      } else if (incoming !== '' && incoming !== null && incoming !== undefined) {
+        out[k] = incoming;
+      } else if (current === undefined) {
+        out[k] = incoming;
+      }
+    });
+    return out;
+  }
+  function mergeKB(groups, fixedType) {
     var out = [], positions = {};
     groups.forEach(function (list) {
       (list || []).forEach(function (x) {
-        var key = entryKey(x.a !== undefined ? 'pairs' : '', x);
+        var type = fixedType || (x.a !== undefined ? 'pairs' : '');
+        var key = normalizedEntryKey(type, x);
         if (!key) { out.push(x); return; }
-        if (positions[key] !== undefined) out[positions[key]] = x;
+        if (positions[key] !== undefined) out[positions[key]] = mergeEntry(out[positions[key]], x);
         else { positions[key] = out.length; out.push(x); }
       });
     });
@@ -25,33 +63,38 @@
     typeof KB_HERBS !== 'undefined' ? KB_HERBS : [],
     typeof KB_HERBS_EXTRA !== 'undefined' ? KB_HERBS_EXTRA : [],
     typeof KB_PROCESSED !== 'undefined' ? KB_PROCESSED : []
-  ]);
+  ], 'herbs');
+  if (typeof KB_CLINICAL_DOSES !== 'undefined') {
+    HERBS.forEach(function (h) {
+      if (KB_CLINICAL_DOSES[h.name]) h.dosage = KB_CLINICAL_DOSES[h.name];
+    });
+  }
   var FORMULAS = mergeKB([
     typeof KB_FORMULAS !== 'undefined' ? KB_FORMULAS : [],
     typeof KB_FORMULAS_EXTRA !== 'undefined' ? KB_FORMULAS_EXTRA : [],
     typeof KB_FORMULAS_HANDBOOK !== 'undefined' ? KB_FORMULAS_HANDBOOK : [],
     typeof KB_CLINICAL_FORMULAS !== 'undefined' ? KB_CLINICAL_FORMULAS : []
-  ]);
+  ], 'formulas');
   var DISEASES = mergeKB([
     typeof KB_DISEASES !== 'undefined' ? KB_DISEASES : [],
     typeof KB_CLINICAL_DISEASES !== 'undefined' ? KB_CLINICAL_DISEASES : []
-  ]);
+  ], 'diseases');
   var SYNDROMES = mergeKB([
     typeof KB_SYNDROMES !== 'undefined' ? KB_SYNDROMES : [],
     typeof KB_CLINICAL_SYNDROMES !== 'undefined' ? KB_CLINICAL_SYNDROMES : []
-  ]);
+  ], 'syndromes');
   var SIGNS = typeof KB_SIGNS !== 'undefined' ? KB_SIGNS : [];
   var WESTERN = mergeKB([
     typeof KB_WESTERN !== 'undefined' ? KB_WESTERN : [],
     typeof KB_WESTERN_INTERNAL !== 'undefined' ? KB_WESTERN_INTERNAL : [],
     typeof KB_CLINICAL_WESTERN !== 'undefined' ? KB_CLINICAL_WESTERN : []
-  ]);
+  ], 'western');
   var LABS = typeof KB_LABS !== 'undefined' ? KB_LABS : [];
   var PAIRS = mergeKB([
     typeof KB_PAIRS !== 'undefined' ? KB_PAIRS : [],
     typeof KB_PAIRS_EXTRA !== 'undefined' ? KB_PAIRS_EXTRA : [],
     typeof KB_PAIRS_BOOK !== 'undefined' ? KB_PAIRS_BOOK : []
-  ]);
+  ], 'pairs');
   var SYMPTOMS = typeof KB_SYMPTOMS !== 'undefined' ? KB_SYMPTOMS : [];
   var DRUGS = typeof KB_DRUGS !== 'undefined' ? KB_DRUGS : [];
 
@@ -95,9 +138,36 @@
   customKB.diseases = customKB.diseases || [];
   customKB.signs = customKB.signs || [];
   customKB.suppress = customKB.suppress || [];
-  ['western', 'drugs', 'labs', 'symptoms', 'syndromes', 'pairs'].forEach(function (k) {
-    customKB[k] = customKB[k] || [];
+  ['herbs', 'formulas', 'diseases', 'signs', 'western', 'drugs', 'labs', 'symptoms', 'syndromes', 'pairs'].forEach(function (k) {
+    customKB[k] = mergeKB([customKB[k] || []], k);
   });
+
+  var LS_KB_FAVORITES = 'tcm_kb_favorites_v1';
+  var favoriteKB = loadJSON(LS_KB_FAVORITES, []);
+  function favoriteKey(type, name) {
+    if (type === 'pairs') name = String(name).split('·').sort().join('·');
+    return type + '|' + name;
+  }
+  function isFavorite(type, name) {
+    return favoriteKB.indexOf(favoriteKey(type, name)) >= 0;
+  }
+  function toggleFavorite(type, name) {
+    var key = favoriteKey(type, name), index = favoriteKB.indexOf(key);
+    if (index >= 0) favoriteKB.splice(index, 1);
+    else favoriteKB.push(key);
+    localStorage.setItem(LS_KB_FAVORITES, JSON.stringify(favoriteKB));
+    return index < 0;
+  }
+  function favoriteEntryInfo(entry) {
+    if (!entry) return null;
+    var type = { disease: 'diseases', alias: 'diseases', syndrome: 'syndromes', sign: 'signs', formula: 'formulas', western: 'western', symptom: 'symptoms', drug: 'drugs', lab: 'labs', herb: 'herbs' }[entry.type];
+    if (!type) return null;
+    return { type: type, name: entry.data.name || entry.data.term };
+  }
+  function isFavoriteTerm(term) {
+    var info = favoriteEntryInfo(buildTermIndex()[term]);
+    return !!(info && isFavorite(info.type, info.name));
+  }
 
   function isSuppressed(type, name) {
     return customKB.suppress.indexOf(type + '|' + name) >= 0;
@@ -105,14 +175,47 @@
   function vis(list, type) {
     return list.filter(function (x) { return !isSuppressed(type, entryKey(type, x)); });
   }
-  function allHerbEntries() { return vis(HERBS, 'herbs').concat(customKB.herbs); }
-  function allFormulaEntries() { return vis(FORMULAS, 'formulas').concat(customKB.formulas); }
-  function allWesternEntries() { return vis(WESTERN, 'western').concat(customKB.western); }
-  function allIndependentSyndromes() { return vis(SYNDROMES, 'syndromes').concat(customKB.syndromes); }
-  function allPairEntries() { return vis(PAIRS, 'pairs').concat(customKB.pairs); }
+  var ENTRY_CACHE = {};
+  function cachedMergedEntries(key, groups, type) {
+    if (!ENTRY_CACHE[key]) ENTRY_CACHE[key] = mergeKB(groups, type);
+    return ENTRY_CACHE[key];
+  }
+  function allHerbEntries() {
+    if (ENTRY_CACHE.herbs) return ENTRY_CACHE.herbs;
+    var all = mergeKB([vis(HERBS, 'herbs'), customKB.herbs], 'herbs');
+    all.forEach(function (h) {
+      if (!h.py) h.py = toPy(h.name) || '';
+      if (!h.parent) return;
+      var parent = all.find(function (x) { return x.name === h.parent; });
+      if (!parent) return;
+      ['cat', 'dosage', 'nature', 'effect', 'usage', 'caution'].forEach(function (field) {
+        if (!h[field] && parent[field]) h[field] = parent[field];
+      });
+    });
+    ENTRY_CACHE.herbs = all;
+    return all;
+  }
+  function allFormulaEntries() { return cachedMergedEntries('formulas', [vis(FORMULAS, 'formulas'), customKB.formulas], 'formulas'); }
+  function allDiseaseEntries() { return cachedMergedEntries('diseases', [vis(DISEASES, 'diseases'), customKB.diseases], 'diseases'); }
+  function allWesternEntries() { return cachedMergedEntries('western', [vis(WESTERN, 'western'), customKB.western], 'western'); }
+  function allIndependentSyndromes() { return cachedMergedEntries('syndromes', [vis(SYNDROMES, 'syndromes'), customKB.syndromes], 'syndromes'); }
+  function allPairEntries() { return cachedMergedEntries('pairs', [vis(PAIRS, 'pairs'), customKB.pairs], 'pairs'); }
 
-  function persist() { localStorage.setItem(LS_PATIENTS, JSON.stringify(patients)); }
-  function persistKB() { localStorage.setItem(LS_KB_CUSTOM, JSON.stringify(customKB)); }
+  function persist() {
+    try { localStorage.setItem(LS_PATIENTS, JSON.stringify(patients)); return true; }
+    catch (e) {
+      setStatus('保存失败：存储空间不足');
+      toast('浏览器存储空间不足，请先导出备份并删除不需要的图片');
+      return false;
+    }
+  }
+  function persistKB() {
+    ENTRY_CACHE = {};
+    TERM_INDEX = null;
+    TREAT_INDEX = null;
+    try { localStorage.setItem(LS_KB_CUSTOM, JSON.stringify(customKB)); return true; }
+    catch (e) { toast('知识库保存失败：浏览器存储空间不足'); return false; }
+  }
 
   function uid() {
     return Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
@@ -155,6 +258,54 @@
     });
   }
 
+  function ageFromBirthDate(birthDate, onDate) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(birthDate || '')) return '';
+    var parts = birthDate.split('-').map(Number);
+    var birth = new Date(parts[0], parts[1] - 1, parts[2]);
+    var today = new Date();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(onDate || '')) {
+      var ref = onDate.split('-').map(Number);
+      today = new Date(ref[0], ref[1] - 1, ref[2]);
+    }
+    if (birth.getFullYear() !== parts[0] || birth.getMonth() !== parts[1] - 1 || birth.getDate() !== parts[2] || birth > today) return '';
+    var age = today.getFullYear() - parts[0];
+    if (today.getMonth() < parts[1] - 1 || (today.getMonth() === parts[1] - 1 && today.getDate() < parts[2])) age--;
+    return String(age);
+  }
+  function normalizeBirthDate(value) {
+    var s = String(value || '').trim();
+    var m = s.match(/^(\d{4})\D+(\d{1,2})\D+(\d{1,2})\D*$/);
+    if (!m && /^\d{8}$/.test(s)) m = [s, s.slice(0, 4), s.slice(4, 6), s.slice(6, 8)];
+    if (!m) return '';
+    var normalized = m[1] + '-' + ('0' + Number(m[2])).slice(-2) + '-' + ('0' + Number(m[3])).slice(-2);
+    return ageFromBirthDate(normalized) === '' ? '' : normalized;
+  }
+  function displayAge(p) {
+    if (p.birthDate) return ageFromBirthDate(p.birthDate);
+    return p.age === undefined ? '' : String(p.age);
+  }
+  function displayAgeAtVisit(p, v) {
+    return ageFromBirthDate(p.birthDate, v.visitDate) || displayAge(p);
+  }
+  function visitAgeText(p, v) {
+    var age = displayAgeAtVisit(p, v);
+    return age === '' ? '—' : (p.birthDateApprox ? '约' : '') + age + '岁';
+  }
+  function chiefComplaint(v) {
+    var m = (v.condition || '').match(/(?:^|\n)主诉：([^\n]*)/);
+    return m ? m[1].trim() : '';
+  }
+  function diagnosisList(v) {
+    var out = [];
+    [v.tcmDiagnosis, v.syndrome, v.westernDiagnosis].forEach(function (value) {
+      (value || '').split('、').forEach(function (name) {
+        name = name.trim();
+        if (name && out.indexOf(name) < 0) out.push(name);
+      });
+    });
+    return out;
+  }
+
   function findPatient(id) {
     for (var i = 0; i < patients.length; i++) if (patients[i].id === id) return patients[i];
     return null;
@@ -163,44 +314,113 @@
     for (var i = 0; i < patient.visits.length; i++) if (patient.visits[i].id === vid) return patient.visits[i];
     return null;
   }
+  var COND_LABELS = ['主诉：', '现病史：', '既往史：', '月经史：', '四诊：'];
+  function conditionTemplate(menstrualHistory) {
+    return COND_LABELS.map(function (label) {
+      return label + (label === '月经史：' ? (menstrualHistory || '') : '');
+    }).join('\n');
+  }
   function newVisit() {
     var t = new Date();
     return {
       id: uid(), updatedAt: Date.now(),
       visitDate: t.getFullYear() + '-' + ('0' + (t.getMonth() + 1)).slice(-2) + '-' + ('0' + t.getDate()).slice(-2),
-      condition: '',
+      condition: conditionTemplate(''), menstrualHistory: '',
       tcmDiagnosis: '', syndrome: '', westernDiagnosis: '',
       treatment: '',
       herbs: [],
       prescriptionNote: '',
-      notes: ''
+      notes: '', noteImages: []
     };
   }
   function sortedVisits(p) {
     return p.visits.slice().sort(function (a, b) { return b.updatedAt - a.updatedAt; });
   }
 
-  // 旧版就诊记录字段迁移（v1 → v2）
+  // 旧版就诊记录字段迁移（v1 → v3）
   function migrateVisit(v) {
-    if (v.condition !== undefined) return v;
-    var parts = [];
-    [['主诉', v.chiefComplaint], ['现病史', v.presentIllness], ['既往史', v.pastHistory],
-     ['过敏史', v.allergyHistory], ['望诊', v.inspection], ['闻诊', v.auscultation],
-     ['问诊', v.inquiry], ['舌象', v.tongue], ['脉象', v.pulse]].forEach(function (pair) {
-      if (pair[1]) parts.push(pair[0] + '：' + pair[1]);
+    if (v.condition === undefined) {
+      var parts = [];
+      [['主诉', v.chiefComplaint], ['现病史', v.presentIllness], ['既往史', v.pastHistory],
+       ['过敏史', v.allergyHistory], ['望诊', v.inspection], ['闻诊', v.auscultation],
+       ['问诊', v.inquiry], ['舌象', v.tongue], ['脉象', v.pulse]].forEach(function (pair) {
+        if (pair[1]) parts.push(pair[0] + '：' + pair[1]);
+      });
+      v.condition = parts.join('\n');
+      var notes = [];
+      [['针灸及其他疗法', v.acupuncture], ['医嘱', v.advice], ['跟诊体会', v.reflection]].forEach(function (pair) {
+        if (pair[1]) notes.push(pair[0] + '：' + pair[1]);
+      });
+      v.notes = notes.join('\n');
+      v.treatment = v.treatmentPrinciple || '';
+      v.prescriptionNote = v.prescription || '';
+      v.herbs = [];
+    }
+    v.menstrualHistory = v.menstrualHistory || '';
+    if (v.condition) {
+      var menstrualLine = v.condition.match(/(?:^|\n)月经史：([^\n]*)/);
+      if (menstrualLine) {
+        v.menstrualHistory = menstrualLine[1].trim() || v.menstrualHistory;
+      } else {
+        var line = '月经史：' + v.menstrualHistory;
+        if (/(?:^|\n)四诊：/.test(v.condition)) {
+          v.condition = v.condition.replace(/(^|\n)四诊：/, function (_, lead) {
+            return lead + line + '\n四诊：';
+          });
+        } else {
+          v.condition += '\n' + line;
+        }
+      }
+    } else if (v.menstrualHistory) {
+      v.condition = conditionTemplate(v.menstrualHistory);
+    }
+    v.noteImages = (Array.isArray(v.noteImages) ? v.noteImages : []).filter(function (img) {
+      return img && typeof img.dataUrl === 'string' && img.dataUrl.indexOf('data:image/') === 0;
     });
-    v.condition = parts.join('\n');
-    var notes = [];
-    [['针灸及其他疗法', v.acupuncture], ['医嘱', v.advice], ['跟诊体会', v.reflection]].forEach(function (pair) {
-      if (pair[1]) notes.push(pair[0] + '：' + pair[1]);
-    });
-    v.notes = notes.join('\n');
-    v.treatment = v.treatmentPrinciple || '';
-    v.prescriptionNote = v.prescription || '';
-    v.herbs = [];
+    v.herbs = Array.isArray(v.herbs) ? v.herbs : [];
     return v;
   }
-  patients.forEach(function (p) { p.visits = (p.visits || []).map(migrateVisit); });
+  function setBirthYearFromAge(p, value) {
+    var age = parseInt(value, 10);
+    if (isNaN(age) || age < 0 || age > 120) return false;
+    var hadBirthDate = !!normalizeBirthDate(p.birthDate);
+    var parts = hadBirthDate ? p.birthDate.split('-').map(Number) : [0, 1, 1];
+    var today = new Date();
+    var year = today.getFullYear() - age;
+    if (today.getMonth() + 1 < parts[1] || (today.getMonth() + 1 === parts[1] && today.getDate() < parts[2])) year--;
+    var day = Math.min(parts[2], new Date(year, parts[1], 0).getDate());
+    p.birthDate = year + '-' + pad(parts[1]) + '-' + pad(day);
+    if (!hadBirthDate) p.birthDateApprox = true;
+    return true;
+  }
+  function ensureApproximateBirthDate(p) {
+    if (p.birthDate) {
+      if (p.birthDateApprox && /-07-01$/.test(p.birthDate)) {
+        p.birthDate = p.birthDate.slice(0, 4) + '-01-01';
+        return true;
+      }
+      return false;
+    }
+    if (p.age === undefined || String(p.age).trim() === '') return false;
+    var age = parseInt(p.age, 10);
+    if (isNaN(age) || age < 0 || age > 120) return false;
+    p.birthDate = (new Date().getFullYear() - age) + '-01-01';
+    p.birthDateApprox = true;
+    return true;
+  }
+  var initialMigrationDirty = false;
+  patients.forEach(function (p) {
+    function migrationSnapshot() {
+      return JSON.stringify([p.birthDate, p.birthDateApprox, (p.visits || []).map(function (v) {
+        return [v.condition, v.menstrualHistory];
+      })]);
+    }
+    var before = migrationSnapshot();
+    p.visits = (p.visits || []).map(migrateVisit);
+    ensureApproximateBirthDate(p);
+    if (before !== migrationSnapshot()) initialMigrationDirty = true;
+  });
+  if (initialMigrationDirty) persist();
 
   // ---------- 词条索引（用于悬浮弹窗） ----------
   var TERM_INDEX = null;
@@ -213,7 +433,7 @@
   function buildTermIndex() {
     if (TERM_INDEX) return TERM_INDEX;
     TERM_INDEX = {};
-    vis(DISEASES, 'diseases').forEach(function (d) {
+    allDiseaseEntries().forEach(function (d) {
       addTerm(d.name, { type: 'disease', data: d });
       (d.alias || '').split(/[、,，]/).forEach(function (a) {
         a = a.trim();
@@ -228,46 +448,40 @@
       addTerm(s.name, { type: 'syndrome', data: s });
       addTerm(s.name.replace(/证$/, ''), { type: 'syndrome', data: s });
     });
-    vis(SIGNS, 'signs').forEach(function (s) { addTerm(s.term, { type: 'sign', data: s }); });
+    var allSigns = mergeKB([vis(SIGNS, 'signs'), customKB.signs], 'signs');
+    allSigns.forEach(function (s) { addTerm(s.term, { type: 'sign', data: s }); });
     // 舌脉常见口语变体
     var SIGN_ALIAS = { '裂纹': '裂纹舌', '舌体胖大': '胖大舌', '舌胖大': '胖大舌', '舌胖': '胖大舌', '齿痕': '齿痕舌', '齿印': '齿痕舌', '苔腻': '苔白腻', '舌苔厚': '苔白厚' };
     for (var sa in SIGN_ALIAS) {
       var st = SIGN_ALIAS[sa];
-      for (var si = 0; si < SIGNS.length; si++) {
-        if (SIGNS[si].term === st) { addTerm(sa, { type: 'alias', data: { term: sa, category: '舌象', indicates: SIGNS[si].indicates, related: '见「' + st + '」：' + (SIGNS[si].related || ''), formulas: SIGNS[si].formulas } }); break; }
+      for (var si = 0; si < allSigns.length; si++) {
+        if (allSigns[si].term === st) { addTerm(sa, { type: 'alias', data: { term: sa, category: '舌象', indicates: allSigns[si].indicates, related: '见「' + st + '」：' + (allSigns[si].related || ''), formulas: allSigns[si].formulas } }); break; }
       }
     }
-    vis(FORMULAS, 'formulas').forEach(function (f) { addTerm(f.name, { type: 'formula', data: f }); });
-    vis(WESTERN, 'western').forEach(function (w) { addTerm(w.name, { type: 'western', data: w }); });
-    vis(LABS, 'labs').forEach(function (l) {
+    allFormulaEntries().forEach(function (f) { addTerm(f.name, { type: 'formula', data: f }); });
+    allHerbEntries().forEach(function (h) { addTerm(h.name, { type: 'herb', data: h }); });
+    allWesternEntries().forEach(function (w) { addTerm(w.name, { type: 'western', data: w }); });
+    mergeKB([vis(LABS, 'labs'), customKB.labs], 'labs').forEach(function (l) {
       addTerm(l.term, { type: 'lab', data: l });
       (l.alias || '').split(/[、,，]/).forEach(function (a) {
         a = a.trim();
         if (a && a.length >= 2) addTerm(a, { type: 'lab', data: l });
       });
     });
-    vis(SYMPTOMS, 'symptoms').forEach(function (s) {
+    mergeKB([vis(SYMPTOMS, 'symptoms'), customKB.symptoms], 'symptoms').forEach(function (s) {
       addTerm(s.term, { type: 'symptom', data: s });
       (s.alias || '').split(/[、,，]/).forEach(function (a) {
         a = a.trim();
         if (a && a.length >= 2) addTerm(a, { type: 'symptom', data: s });
       });
     });
-    vis(DRUGS, 'drugs').forEach(function (d) {
+    mergeKB([vis(DRUGS, 'drugs'), customKB.drugs], 'drugs').forEach(function (d) {
       addTerm(d.name, { type: 'drug', data: d });
       (d.alias || '').split(/[、,，]/).forEach(function (a) {
         a = a.trim();
         if (a && a.length >= 2) addTerm(a, { type: 'drug', data: d });
       });
     });
-    // 自定义知识也参与识别
-    customKB.diseases.forEach(function (d) { addTerm(d.name, { type: 'disease', data: d }); });
-    customKB.signs.forEach(function (s) { addTerm(s.term, { type: 'sign', data: s }); });
-    customKB.formulas.forEach(function (f) { addTerm(f.name, { type: 'formula', data: f }); });
-    customKB.western.forEach(function (w) { addTerm(w.name, { type: 'western', data: w }); });
-    customKB.drugs.forEach(function (d) { addTerm(d.name, { type: 'drug', data: d }); });
-    customKB.labs.forEach(function (l) { addTerm(l.term, { type: 'lab', data: l }); });
-    customKB.symptoms.forEach(function (s) { addTerm(s.term, { type: 'symptom', data: s }); });
     return TERM_INDEX;
   }
 
@@ -374,6 +588,8 @@
       if (data.composition) h += '<div class="kp-row"><b>组成</b>　' + esc(data.composition) + '</div>';
       if (data.effect) h += '<div class="kp-row"><b>功用</b>　' + esc(data.effect) + '</div>';
       if (data.indications) h += '<div class="kp-row"><b>主治</b>　' + esc(data.indications) + '</div>';
+      if (data.classic) h += '<div class="kp-row"><b>方解</b>　' + esc(data.classic) + '</div>';
+      if (data.source) h += '<div class="kp-meta">来源：' + esc(data.source) + '</div>';
     } else if (type === 'western') {
       h += '<div class="kp-title">' + esc(data.name) + '<span class="kp-meta">　西医疾病</span></div>';
       if (data.brief) h += '<div class="kp-row">' + esc(data.brief) + '</div>';
@@ -419,18 +635,77 @@
     popEl.addEventListener('mouseenter', function () { clearTimeout(popHideTimer); });
     popEl.addEventListener('mouseleave', scheduleHidePop);
   }
+  function openQuickKnowledgeEditor(type, data, parent, isNew) {
+    if (type === 'syndrome' && parent) { type = 'disease'; data = parent; }
+    var kbType = { disease: 'diseases', alias: 'diseases', syndrome: 'syndromes', sign: 'signs', formula: 'formulas', western: 'western', drug: 'drugs', lab: 'labs', symptom: 'symptoms', pair: 'pairs', herb: 'herbs' }[type];
+    if (!kbType || !data) return;
+    hidePop();
+    var overlay = document.createElement('div');
+    overlay.className = 'quick-editor-overlay';
+    overlay.innerHTML = '<div class="quick-editor-modal"><div class="quick-editor-host"></div></div>';
+    document.body.appendChild(overlay);
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) overlay.remove(); });
+    var target = { host: overlay.querySelector('.quick-editor-host'), quick: true, overlay: overlay, quickNew: !!isNew };
+    if (!isNew) {
+      var key = normalizedEntryKey(kbType, data);
+      customKB[kbType].forEach(function (x, i) {
+        if (normalizedEntryKey(kbType, x) === key) target.customIdx = i;
+      });
+      if (target.customIdx === undefined) target.builtinName = entryKey(kbType, data);
+    }
+    renderCustomForm(kbType, data, target);
+  }
+  function addPopEdit(onEdit, label) {
+    if (!popEl) return;
+    var btn = document.createElement('button');
+    btn.className = 'secondary small kp-edit';
+    btn.textContent = label || '编辑此词条';
+    btn.onclick = function (e) { e.stopPropagation(); onEdit(); };
+    popEl.appendChild(btn);
+  }
+  function addPopFavorite(type, name, anchorEl) {
+    if (!popEl || !type || !name) return;
+    var btn = document.createElement('button');
+    btn.className = 'secondary small kp-favorite';
+    function refresh() {
+      var favorite = isFavorite(type, name);
+      btn.textContent = favorite ? '取消收藏' : '收藏词条';
+      btn.classList.toggle('active', favorite);
+      if (anchorEl) {
+        anchorEl.classList.toggle('favorite-term', favorite);
+        var chip = anchorEl.closest('.herb-chip');
+        if (chip) chip.classList.toggle('favorite-term', favorite);
+      }
+      Array.prototype.forEach.call(document.querySelectorAll('[data-term]'), function (el) {
+        el.classList.toggle('favorite-term', isFavoriteTerm(el.dataset.term));
+      });
+    }
+    btn.onclick = function (e) {
+      e.stopPropagation();
+      toggleFavorite(type, name);
+      refresh();
+    };
+    refresh();
+    popEl.appendChild(btn);
+  }
   function showPop(anchorEl, term) {
     var entry = buildTermIndex()[term];
     if (!entry) return;
+    if (entry.type === 'herb') { showHerbPop(anchorEl, entry.data.name); return; }
     showPopRaw(anchorEl, '<div class="kp-term">' + esc(term) + '</div>' +
       popContent(entry.type, entry.data, entry.parent));
+    var favorite = favoriteEntryInfo(entry);
+    if (favorite) addPopFavorite(favorite.type, favorite.name, anchorEl);
+    addPopEdit(function () { openQuickKnowledgeEditor(entry.type, entry.data, entry.parent, false); },
+      entry.type === 'syndrome' && entry.parent ? '编辑所属疾病与证型' : '编辑此词条');
   }
   // 单味药悬浮说明
   function showHerbPop(anchorEl, name) {
     var h = findHerb(name);
     if (!h) {
       showPopRaw(anchorEl, '<div class="kp-title">' + esc(name) + '</div>' +
-        '<div class="kp-row">知识库暂无该药，可在「知识库 → 添加我的知识」中录入。</div>');
+        '<div class="kp-row">知识库暂无该药，可直接补充性味、功效与常用量。</div>');
+      addPopEdit(function () { openQuickKnowledgeEditor('herb', { name: name, py: toPy(name) || '' }, null, true); }, '添加此药到知识库');
       return;
     }
     showPopRaw(anchorEl,
@@ -443,13 +718,15 @@
       (h.caution ? '<div class="kp-row"><b>使用注意</b>　' + esc(h.caution) + '</div>' : '') +
       (h.classic ? '<div class="kp-row"><b>说明</b>　' + esc(h.classic) + '</div>' : '') +
       (h.source ? '<div class="kp-meta">来源：' + esc(h.source) + '</div>' : ''));
+    addPopFavorite('herbs', h.name, anchorEl);
+    addPopEdit(function () { openQuickKnowledgeEditor('herb', h, null, false); });
   }
   // 治法 → 对应证型 反查
   var TREAT_INDEX = null;
   function buildTreatIndex() {
     if (TREAT_INDEX) return TREAT_INDEX;
     TREAT_INDEX = {};
-    vis(DISEASES, 'diseases').concat(customKB.diseases).forEach(function (d) {
+    allDiseaseEntries().forEach(function (d) {
       (d.syndromes || []).forEach(function (s) {
         if (!s.treatment) return;
         (TREAT_INDEX[s.treatment] = TREAT_INDEX[s.treatment] || []).push({ syn: s, disease: d });
@@ -549,6 +826,7 @@
   var backBtn = document.getElementById('backBtn');
   var navHome = document.getElementById('navHome');
   var navKB = document.getElementById('navKB');
+  var navArchive = document.getElementById('navArchive');
   var navData = document.getElementById('navData');
 
   function setHeader(title, showBack, backTarget) {
@@ -556,8 +834,9 @@
     backBtn.classList.toggle('hidden', !showBack);
     backBtn.onclick = showBack ? function () { location.hash = backTarget; } : null;
     var h = location.hash || '#/';
-    navHome.classList.toggle('active', h.indexOf('#/kb') !== 0 && h.indexOf('#/data') !== 0);
+    navHome.classList.toggle('active', ['#/kb', '#/data', '#/archive'].every(function (prefix) { return h.indexOf(prefix) !== 0; }));
     navKB.classList.toggle('active', h.indexOf('#/kb') === 0);
+    navArchive.classList.toggle('active', h.indexOf('#/archive') === 0);
     navData.classList.toggle('active', h.indexOf('#/data') === 0);
   }
   function setStatus(s) { saveStatus.textContent = s; }
@@ -567,9 +846,34 @@
     return pad(t.getHours()) + ':' + pad(t.getMinutes()) + ':' + pad(t.getSeconds());
   }
 
-  navHome.onclick = function () { location.hash = '#/'; };
-  navKB.onclick = function () { location.hash = '#/kb'; };
-  navData.onclick = function () { location.hash = '#/data'; };
+  function rememberArchivePosition() {
+    if ((location.hash || '').indexOf('#/archive') === 0) {
+      archiveNavigation.scroll = window.scrollY;
+      archiveNavigation.restore = true;
+    }
+  }
+  navHome.onclick = function () { rememberArchivePosition(); location.hash = '#/'; };
+  navKB.onclick = function () { rememberArchivePosition(); location.hash = '#/kb'; };
+  navArchive.onclick = function () {
+    var scroll = archiveNavigation.scroll;
+    location.hash = '#/archive';
+    if (scroll > 0) setTimeout(function () { window.scrollTo(0, scroll); }, 120);
+  };
+  navData.onclick = function () { rememberArchivePosition(); location.hash = '#/data'; };
+
+  function refreshDynamicAges() {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-dynamic-age]'), function (el) {
+      var p = findPatient(el.dataset.dynamicAge);
+      if (!p) return;
+      var age = displayAge(p);
+      if (el.tagName === 'INPUT') {
+        if (document.activeElement !== el) el.value = age;
+      } else el.textContent = age === '' ? '' : (p.birthDateApprox ? '约' : '') + age + '岁';
+    });
+  }
+  setInterval(refreshDynamicAges, 60000);
+  window.addEventListener('focus', refreshDynamicAges);
+  document.addEventListener('visibilitychange', function () { if (!document.hidden) refreshDynamicAges(); });
 
   // ---------- 视图：患者列表 ----------
   // ---------- 视图：患者列表（分组文件夹系统） ----------
@@ -636,7 +940,7 @@
     app.innerHTML =
       '<div class="container">' +
       '<div class="card"><h2>数据备份与迁移</h2>' +
-      '<p class="hint">数据（含分组）保存在本浏览器中。换设备或换浏览器前，请先「导出数据」，在新设备上「导入数据」。建议定期导出备份。</p>' +
+      '<p class="hint">数据（含分组和知识收藏）保存在本浏览器中。换设备或换浏览器前，请先「导出数据」，在新设备上「导入数据」。建议定期导出备份。</p>' +
       '<div class="data-row mt16">' +
       '<button class="secondary" id="exportBtn">导出数据</button>' +
       '<button class="secondary" id="importBtn">导入数据</button>' +
@@ -653,18 +957,20 @@
   function patientRow(p) {
     var visits = sortedVisits(p);
     var last = visits[0];
-    var sub = [];
-    if (last && last.tcmDiagnosis) sub.push(last.tcmDiagnosis);
-    if (last && last.syndrome) sub.push(last.syndrome);
+    var diagnoses = last ? diagnosisList(last).join(' · ') : '';
+    var chief = last ? chiefComplaint(last) : '';
+    var age = displayAge(p);
     var groupsTxt = patientFolders(p).join('、');
     return '<div class="list-item" data-pid="' + p.id + '">' +
       (manageMode ? '<input type="checkbox" class="row-check" data-pid="' + p.id + '"' + (checkedPatients[p.id] ? ' checked' : '') + '>' : '') +
       '<div class="row1"><span class="name">' + esc(p.name) +
-      (p.gender ? ' <span class="hint">' + esc(p.gender) + (p.age ? ' · ' + esc(p.age) + '岁' : '') + '</span>' : '') +
+      ((p.gender || age !== '') ? ' <span class="hint">' + esc(p.gender || '') +
+        (age !== '' ? (p.gender ? ' · ' : '') + '<span data-dynamic-age="' + p.id + '">' + esc((p.birthDateApprox ? '约' : '') + age + '岁') + '</span>' : '') + '</span>' : '') +
       (groupsTxt ? ' <span class="hint">📁' + esc(groupsTxt) + '</span>' : '') +
       '</span><span class="date">' + p.visits.length + ' 次就诊' +
       '<span class="row-del" data-pid="' + p.id + '" title="删除该患者">×</span></span></div>' +
-      '<div class="sub">' + esc(sub.join(' · ') || '—') + '</div></div>';
+      '<div class="sub"><b>诊断/证型：</b>' + esc(diagnoses || '—') + '</div>' +
+      (chief ? '<div class="sub patient-chief"><b>主诉：</b>' + esc(chief) + '</div>' : '') + '</div>';
   }
 
   function bindPatientRows(box) {
@@ -725,6 +1031,7 @@
     }
     function createPatient(f) {
       var p = { id: uid(), name: f.name, gender: f.gender, age: f.age, note: '', folders: g ? [g] : [], visits: [] };
+      ensureApproximateBirthDate(p);
       patients.push(p);
       persist();
       return p;
@@ -736,7 +1043,8 @@
       var h = '';
       matched.forEach(function (p) {
         var inGroup = patientFolders(p).indexOf(g) >= 0;
-        var info = [p.gender, p.age ? p.age + '岁' : '', p.note].filter(Boolean).join(' · ');
+        var age = displayAge(p);
+        var info = [p.gender, age !== '' ? age + '岁' : '', p.note].filter(Boolean).join(' · ');
         h += '<div class="match-item" data-pid="' + p.id + '">' + esc(p.name) +
           (info ? ' <span class="match-info">' + esc(info) + '</span>' : '') +
           '<div class="sub">已有 ' + p.visits.length + ' 次就诊' +
@@ -790,7 +1098,7 @@
       if (!searching) return true;
       if (p.name.toLowerCase().indexOf(q) >= 0) return true;
       return p.visits.some(function (v) {
-        return (v.tcmDiagnosis + ' ' + v.syndrome + ' ' + v.westernDiagnosis).toLowerCase().indexOf(q) >= 0;
+        return (v.tcmDiagnosis + ' ' + v.syndrome + ' ' + v.westernDiagnosis + ' ' + (v.condition || '')).toLowerCase().indexOf(q) >= 0;
       });
     }
 
@@ -944,38 +1252,44 @@
     var folderSet = allGroups();
 
     var visits = sortedVisits(p);
+    var age = displayAge(p);
     app.innerHTML =
       '<div class="container">' +
-      '<div class="card"><h2>患者信息</h2>' +
-      '<div class="field-row">' +
-      '<div class="field"><label>姓名</label><input data-pfield="name" value="' + esc(p.name) + '"></div>' +
-      '<div class="field"><label>性别</label><select data-pfield="gender">' +
+      '<div class="card patient-info-card"><div class="patient-info-grid">' +
+      '<div class="field patient-name-field"><label>姓名</label><input data-pfield="name" value="' + esc(p.name) + '"></div>' +
+      '<div class="field patient-gender-field"><label>性别</label><select data-pfield="gender">' +
       '<option value=""></option>' +
       '<option' + (p.gender === '男' ? ' selected' : '') + '>男</option>' +
       '<option' + (p.gender === '女' ? ' selected' : '') + '>女</option></select></div>' +
-      '<div class="field"><label>年龄</label><input data-pfield="age" value="' + esc(p.age) + '"></div>' +
-      '</div>' +
-      '<div class="field"><label>所属分组（可同时在多个组；输入组名回车加入）</label>' +
+      '<div class="field patient-birth-field"><label>出生日期' + (p.birthDateApprox ? '（估算）' : '') + '</label>' +
+      '<div class="birth-date-row"><input type="text" id="patientBirthDate" data-pfield="birthDate" value="' + esc(p.birthDate || '') + '" placeholder="YYYY-MM-DD" inputmode="numeric" autocomplete="off">' +
+      '<button type="button" class="secondary small" id="birthPickerBtn">日历</button></div>' +
+      '<input type="date" id="birthDatePicker" class="hidden" value="' + esc(normalizeBirthDate(p.birthDate)) + '" aria-label="选择出生日期"></div>' +
+      '<div class="field patient-age-field"><label>年龄</label>' +
+      '<input id="patientAge" data-pfield="age" data-dynamic-age="' + p.id + '" inputmode="numeric" value="' + esc(age) + '"></div>' +
+      '<div class="field patient-address-field"><label>单位 / 住址</label><input data-pfield="address" value="' + esc(p.address || '') + '"></div>' +
+      '<div class="field patient-note-field"><label>备注</label><input data-pfield="note" value="' + esc(p.note) + '"></div>' +
+      '<div class="field patient-group-field"><label>分组</label>' +
       '<div class="multi" id="folderChips"></div>' +
-      '<input id="folderInput" list="folderList" placeholder="如：脾胃病组" autocomplete="off">' +
+      '<input id="folderInput" list="folderList" placeholder="分组" autocomplete="off">' +
       '<datalist id="folderList">' + folderSet.map(function (f) { return '<option value="' + esc(f) + '">'; }).join('') + '</datalist></div>' +
-      '<div class="field"><label>备注（区分同名患者）</label><input data-pfield="note" value="' + esc(p.note) + '"></div>' +
-      '</div>' +
+      '</div></div>' +
       '<div class="toolbar"><button id="newVisitBtn">＋ 新建就诊记录</button></div>' +
       '<div id="visitList"></div>' +
-      '<div class="card"><h2>危险操作</h2>' +
-      '<button class="danger small" id="delPatientBtn">删除该患者及全部就诊记录</button></div>' +
+      '<div class="patient-danger"><button class="danger small" id="delPatientBtn">删除该患者及全部就诊记录</button></div>' +
       '</div>';
 
     var vh = '';
     if (!visits.length) vh = '<div class="empty">还没有就诊记录</div>';
     visits.forEach(function (v) {
-      var sub = [v.tcmDiagnosis, v.syndrome].filter(Boolean).join(' · ') ||
-        (v.condition ? v.condition.slice(0, 30) : '—');
+      var diagnoses = diagnosisList(v).join(' · ');
+      var chief = chiefComplaint(v);
       vh += '<div class="list-item" data-vid="' + v.id + '">' +
         '<div class="row1"><span class="name">' + esc(v.visitDate || '未填日期') + '</span>' +
         '<span class="row-del" data-vid="' + v.id + '" title="删除这条就诊">×</span></div>' +
-        '<div class="sub">' + esc(sub) + '</div></div>';
+        '<div class="sub visit-age-label">就诊时年龄：' + esc(visitAgeText(p, v)) + '</div>' +
+        '<div class="sub">' + esc(diagnoses || '—') + '</div>' +
+        (chief ? '<div class="sub patient-chief">主诉：' + esc(chief) + '</div>' : '') + '</div>';
     });
     document.getElementById('visitList').innerHTML = vh;
     Array.prototype.forEach.call(document.querySelectorAll('#visitList .list-item'), function (el) {
@@ -997,10 +1311,35 @@
     Array.prototype.forEach.call(app.querySelectorAll('[data-pfield]'), function (el) {
       el.addEventListener('input', function () {
         p[el.dataset.pfield] = el.value;
+        if (el.dataset.pfield === 'birthDate') {
+          var normalized = normalizeBirthDate(el.value);
+          p.birthDate = normalized || el.value.trim();
+          p.birthDateApprox = false;
+          if (normalized && el.value !== normalized) el.value = normalized;
+          document.getElementById('patientAge').value = displayAge(p);
+          document.getElementById('birthDatePicker').value = normalized;
+        } else if (el.dataset.pfield === 'age' && setBirthYearFromAge(p, el.value)) {
+          p.age = String(parseInt(el.value, 10));
+          el.value = displayAge(p);
+          document.getElementById('patientBirthDate').value = p.birthDate;
+          document.getElementById('birthDatePicker').value = p.birthDate;
+        }
         persist();
         headerTitle.textContent = p.name;
         setStatus('已保存 ' + now());
       });
+    });
+    var birthDatePicker = document.getElementById('birthDatePicker');
+    document.getElementById('birthPickerBtn').onclick = function () {
+      try {
+        if (birthDatePicker.showPicker) birthDatePicker.showPicker();
+        else birthDatePicker.click();
+      } catch (_) { birthDatePicker.click(); }
+    };
+    birthDatePicker.addEventListener('input', function () {
+      var text = document.getElementById('patientBirthDate');
+      text.value = birthDatePicker.value;
+      text.dispatchEvent(new Event('input', { bubbles: true }));
     });
 
     // 分组 chips 编辑
@@ -1045,7 +1384,7 @@
   // ---------- 中药查找与用法 ----------
   var HERB_PREFIX = '炙煅生焦炒酒姜制盐蜜怀川法熟';
   function findHerb(name) {
-    var all = vis(HERBS, 'herbs').concat(customKB.herbs);
+    var all = allHerbEntries();
     for (var i = 0; i < all.length; i++) if (all[i].name === name) return all[i];
     for (var j = 0; j < 2; j++) {
       if (name.length > 1 && HERB_PREFIX.indexOf(name[0]) >= 0) {
@@ -1099,79 +1438,123 @@
     setHeader(p.name + ' · ' + (v.visitDate || '就诊记录'), true, '#/patient/' + pid);
 
     var others = sortedVisits(p).filter(function (x) { return x.id !== vid; });
-    var chips = '';
+    var historyHTML = '';
     if (others.length) {
-      chips = '<div class="history-bar"><span class="hint" style="align-self:center">历史就诊：</span>';
-      others.slice(0, 6).forEach(function (o) {
-        chips += '<span class="history-chip" data-vid="' + o.id + '">' +
-          esc(o.visitDate || '?') + ' ' + esc(o.tcmDiagnosis || '') + '</span>';
-      });
-      chips += '</div>';
+      historyHTML = '<div id="historyOverlay" class="history-overlay hidden">' +
+        '<aside class="history-drawer"><div class="history-head"><div><b>往期就诊</b><div class="hint">展开查看，可将整次记录引入当前就诊</div></div>' +
+        '<button class="secondary small" id="closeHistoryBtn">关闭</button></div>' +
+        others.map(function (o) {
+          var diagnoses = diagnosisList(o).join('、');
+          var herbs = (o.herbs || []).map(function (h) { return h.name + (h.dose ? h.dose + 'g' : ''); }).join('、');
+          return '<details class="history-item"><summary><span>' + esc(o.visitDate || '未填日期') + '</span><small>' + esc(diagnoses || chiefComplaint(o) || '本次未填诊断') + '</small></summary>' +
+            '<div class="history-detail">' + (diagnoses ? '<p><b>诊断/证型：</b>' + esc(diagnoses) + '</p>' : '') +
+            (o.condition ? '<p><b>病情：</b><br>' + esc(o.condition).replace(/\n/g, '<br>') + '</p>' : '') +
+            (o.treatment ? '<p><b>治法：</b>' + esc(o.treatment) + '</p>' : '') +
+            (herbs ? '<p><b>方药：</b>' + esc(herbs) + '</p>' : '') +
+            (o.prescriptionNote ? '<p><b>方名/加减：</b>' + esc(o.prescriptionNote) + '</p>' : '') +
+            '<div class="data-row"><button class="small" data-history-import="' + o.id + '">引入此次记录</button>' +
+            '<button class="secondary small" data-history-open="' + o.id + '">打开原记录</button></div></div></details>';
+        }).join('') + '</aside></div>';
     }
 
-    // 病情记录模板（固定行，不可删除，各行内容增多时自动向下撑开）
-    var COND_LABELS = ['主诉：', '现病史：', '既往史：', '四诊：'];
+    // 病情记录模板（固定行，不可删除，月经史位于既往史与四诊之间）
     if (!v.condition) {
-      v.condition = COND_LABELS.join('\n');
+      v.condition = conditionTemplate(v.menstrualHistory);
       persist();
     }
+    v.menstrualHistory = v.menstrualHistory || '';
+    v.noteImages = Array.isArray(v.noteImages) ? v.noteImages : [];
+    var herbEditMode = false;
 
     app.innerHTML =
-      '<div class="container">' + chips +
+      '<div class="container">' +
 
       '<div class="card card-slim"><span class="slim-label">就诊日期</span>' +
-      '<input type="date" data-field="visitDate" class="date-slim" value="' + esc(v.visitDate) + '"></div>' +
+      '<input type="date" data-field="visitDate" class="date-slim" value="' + esc(v.visitDate) + '">' +
+      '<span class="visit-age-badge" id="visitAgeLabel">就诊时 ' + esc(visitAgeText(p, v)) + '</span>' +
+      (others.length ? '<button class="secondary small history-open-btn" id="openHistoryBtn">往期就诊（' + others.length + '）</button>' : '') + '</div>' +
 
       '<div class="card"><h2>病情记录</h2>' +
       '<div class="field condition-wrap"><pre id="conditionHighlight" class="condition-highlight" aria-hidden="true"></pre>' +
       '<textarea data-field="condition" id="conditionTa" rows="10" spellcheck="false">' + esc(v.condition) + '</textarea></div>' +
-      '<p class="hint">加粗下划线词条可悬停或点击查看注解。</p><div id="termStrip"></div>' +
+      '<p class="hint">加粗下划线词条可悬停或点击查看注解，收藏词条使用金色底纹。</p><div id="termStrip"></div>' +
       '</div>' +
 
       '<div class="card"><h2>诊断与治法</h2>' +
-      '<div class="field-row">' +
-      '<div class="field quick-wrap"><label>中医诊断 / 辨证</label>' +
-      '<div class="multi" id="tcmMulti"></div>' +
-      '<input id="diagInput" placeholder="如：胃脘痛 / wt / 肝郁脾虚证" autocomplete="off">' +
-      '<div id="diagResults" class="quick-results hidden"></div></div>' +
-      '<div class="field quick-wrap"><label>西医诊断</label>' +
-      '<div class="multi" id="wdMulti"></div>' +
-      '<input id="wdiagInput" placeholder="如：慢性胃炎 / mxwy" autocomplete="off">' +
-      '<div id="wdiagResults" class="quick-results hidden"></div></div>' +
-      '</div>' +
+      '<div class="field quick-wrap"><label>诊断 / 证型（中医疾病、证型、西医诊断统一录入）</label>' +
+      '<div class="multi" id="diagMulti"></div>' +
+      '<input id="diagInput" placeholder="如：胃痛 / 肝郁脾虚证 / 慢性胃炎 / mxwy" autocomplete="off">' +
+      '<div id="diagResults" class="quick-results hidden"></div>' +
+      '<p class="hint">输入知识库没有的诊断或证型后按回车，会保存到「待补充知识」，便于以后由 AI 辅助解释并经你审核。</p></div>' +
       '<div class="field quick-wrap"><label>治法</label>' +
       '<input id="treatInput" placeholder="如：平肝潜阳 / pgqy" autocomplete="off">' +
       '<div id="treatInputResults" class="quick-results hidden"></div></div>' +
       '<div id="treatSugg"></div>' +
       '</div>' +
 
-      '<div class="card"><h2>方药</h2>' +
+      '<div class="card"><div class="card-title-row"><h2>方药</h2><button class="secondary small" id="herbEditBtn">编辑药块</button></div>' +
       '<div class="field quick-wrap"><label>添加药物/方剂</label>' +
       '<input id="herbInput" placeholder="如：ch / xcht / 柴胡" autocomplete="off">' +
       '<div id="herbResults" class="quick-results hidden"></div></div>' +
+      '<div id="herbEditHint" class="hint hidden">编辑模式下可换药、删除；按住或长按药块拖动排序。</div>' +
       '<div id="herbGrid"></div>' +
       '<div id="herbSkipHint" class="hint"></div>' +
       '<div id="pairRow"></div>' +
       '<div class="field mt8"><label>方名 / 加减说明</label>' +
       '<textarea data-field="prescriptionNote" rows="2" placeholder="如：小柴胡汤合二陈汤加减">' + esc(v.prescriptionNote) + '</textarea></div>' +
       '<div id="noteFormulaChips"></div>' +
+      '<div id="formulaSourceRow"></div>' +
       '</div>' +
 
       '<div class="card"><div id="tempRow"></div></div>' +
 
       '<div class="card"><h2>备注</h2>' +
       '<div class="field"><textarea data-field="notes" rows="4" placeholder="针灸及其他疗法、医嘱、跟诊体会、老师讲解要点等">' + esc(v.notes) + '</textarea></div>' +
+      '<div class="data-row"><button class="secondary small" id="addNoteImageBtn">＋ 上传图片</button>' +
+      '<input type="file" id="noteImageInput" accept="image/*" multiple class="hidden"></div>' +
+      '<p class="hint">图片会压缩后保存在本机，并随 JSON 备份导出；点击图片看大图，点 × 删除。</p>' +
+      '<div id="noteImageGrid" class="note-image-grid"></div>' +
       '</div>' +
 
       '<button class="danger" id="delVisitBtn" style="width:100%">删除本次就诊记录</button>' +
       '<div style="height:40px"></div>' +
-      '</div>';
+      '</div>' + historyHTML;
 
     setStatus('已保存');
 
-    // 历史就诊跳转
-    Array.prototype.forEach.call(app.querySelectorAll('.history-chip'), function (el) {
-      el.onclick = function () { location.hash = '#/visit/' + p.id + '/' + el.dataset.vid; };
+    function closeHistory() {
+      var overlay = document.getElementById('historyOverlay');
+      if (overlay) overlay.classList.add('hidden');
+    }
+    var openHistoryBtn = document.getElementById('openHistoryBtn');
+    if (openHistoryBtn) openHistoryBtn.onclick = function () { document.getElementById('historyOverlay').classList.remove('hidden'); };
+    var closeHistoryBtn = document.getElementById('closeHistoryBtn');
+    if (closeHistoryBtn) closeHistoryBtn.onclick = closeHistory;
+    var historyOverlay = document.getElementById('historyOverlay');
+    if (historyOverlay) historyOverlay.addEventListener('click', function (e) { if (e.target === historyOverlay) closeHistory(); });
+    Array.prototype.forEach.call(app.querySelectorAll('[data-history-open]'), function (el) {
+      el.onclick = function () { location.hash = '#/visit/' + p.id + '/' + el.dataset.historyOpen; };
+    });
+    Array.prototype.forEach.call(app.querySelectorAll('[data-history-import]'), function (el) {
+      el.onclick = function () {
+        var old = findVisit(p, el.dataset.historyImport);
+        if (!old) return;
+        function applyHistory() {
+          ['condition', 'menstrualHistory', 'tcmDiagnosis', 'syndrome', 'westernDiagnosis', 'treatment', 'prescriptionNote', 'notes'].forEach(function (field) {
+            v[field] = old[field] || '';
+          });
+          v.herbs = JSON.parse(JSON.stringify(old.herbs || []));
+          v.noteImages = JSON.parse(JSON.stringify(old.noteImages || []));
+          v.updatedAt = Date.now();
+          persist();
+          renderVisitEditor(pid, vid);
+          toast('已引入 ' + (old.visitDate || '') + ' 的就诊内容，就诊日期保持本次不变');
+        }
+        var hasContent = v.herbs.length || diagnosisList(v).length || v.treatment || v.notes ||
+          (v.condition && v.condition !== COND_LABELS.join('\n'));
+        if (hasContent) uiConfirm('引入会替换当前病情、诊断、方药和备注，但保留本次就诊日期。确定继续？', applyHistory, '确认引入');
+        else applyHistory();
+      };
     });
 
     // 自动保存
@@ -1181,20 +1564,27 @@
       setStatus('保存中…');
       clearTimeout(saveTimer);
       saveTimer = setTimeout(function () {
-        persist();
-        if (cb) cb();
-        setStatus('已保存 ' + now());
-      }, 400);
+        function save() {
+          persist();
+          if (cb) cb();
+          setStatus('已保存 ' + now());
+        }
+        if (window.requestIdleCallback) window.requestIdleCallback(save, { timeout: 1000 });
+        else setTimeout(save, 0);
+      }, 500);
     }
     Array.prototype.forEach.call(app.querySelectorAll('[data-field]'), function (el) {
       el.addEventListener('input', function () {
         v[el.dataset.field] = el.value;
+        if (el.dataset.field === 'visitDate') {
+          document.getElementById('visitAgeLabel').textContent = '就诊时 ' + visitAgeText(p, v);
+        }
         markDirty(function () {
           if (el.dataset.field === 'visitDate') {
             headerTitle.textContent = p.name + ' · ' + (v.visitDate || '就诊记录');
           }
         });
-        if (el.dataset.field === 'condition' || el.dataset.field === 'tcmDiagnosis' || el.dataset.field === 'syndrome' || el.dataset.field === 'westernDiagnosis' || el.dataset.field === 'prescriptionNote') {
+        if (el.dataset.field !== 'condition' && (el.dataset.field === 'tcmDiagnosis' || el.dataset.field === 'syndrome' || el.dataset.field === 'westernDiagnosis' || el.dataset.field === 'prescriptionNote')) {
           onContentChange(el.dataset.field);
         }
       });
@@ -1227,7 +1617,7 @@
       var re = new RegExp(hits.map(regexEscape).join('|'), 'g');
       var h = '', last = 0, m;
       while ((m = re.exec(text))) {
-        h += esc(text.slice(last, m.index)) + '<span class="inline-term" data-term="' + esc(m[0]) + '">' + esc(m[0]) + '</span>';
+        h += esc(text.slice(last, m.index)) + '<span class="inline-term' + (isFavoriteTerm(m[0]) ? ' favorite-term' : '') + '" data-term="' + esc(m[0]) + '">' + esc(m[0]) + '</span>';
         last = m.index + m[0].length;
       }
       conditionHighlight.innerHTML = h + esc(text.slice(last)) + '\n';
@@ -1248,7 +1638,7 @@
       refreshConditionHighlight(terms);
       if (!terms.length) { termStrip.innerHTML = ''; return; }
       termStrip.innerHTML = '<div class="sugg-label">识别到（悬停/点击查看）：</div><div class="term-strip">' +
-        terms.map(function (t) { return '<span class="term-chip" data-term="' + esc(t) + '">' + esc(t) + '</span>'; }).join('') +
+        terms.map(function (t) { return '<span class="term-chip' + (isFavoriteTerm(t) ? ' favorite-term' : '') + '" data-term="' + esc(t) + '">' + esc(t) + '</span>'; }).join('') +
         '</div>';
       Array.prototype.forEach.call(termStrip.querySelectorAll('.term-chip'), function (el) {
         el.addEventListener('mouseenter', function () { showPop(el, el.dataset.term); });
@@ -1323,68 +1713,41 @@
       });
     }
 
+    var contentScanTimer = null;
     function onContentChange(field) {
-      refreshTerms(field === 'condition' ? app.querySelector('[data-field="condition"]') : null);
-      refreshTreatment();
-      if (field === 'prescriptionNote') refreshNoteFormulas();
+      clearTimeout(contentScanTimer);
+      if (field === 'prescriptionNote') {
+        contentScanTimer = setTimeout(refreshNoteFormulas, 100);
+        return;
+      }
+      function scan() {
+        refreshTerms(field === 'condition' ? app.querySelector('[data-field="condition"]') : null);
+        refreshTreatment();
+      }
+      if (field === 'condition') contentScanTimer = setTimeout(scan, 120);
+      else scan();
     }
 
-    // ===== 多值 chips（中医诊断/西医诊断/辨证） =====
-    function getMulti(field) {
-      return (v[field] || '').split('、').map(function (s) { return s.trim(); }).filter(Boolean);
+    // ===== 统一诊断与通用联想 =====
+    function suggestionScore(name, py, q) {
+      name = (name || '').toLowerCase();
+      py = (py || '').toLowerCase();
+      if (name === q) return 0;
+      if (py && py === q) return 1;
+      if (name.indexOf(q) === 0) return 2;
+      if (py && py.indexOf(q) === 0) return 3;
+      if (name.indexOf(q) >= 0) return 4;
+      return 5;
     }
-    function setMulti(field, arr) {
-      v[field] = arr.join('、');
-      markDirty();
-      onContentChange(field);
-    }
-    function renderMulti(boxId, field, popType) {
-      var box = document.getElementById(boxId);
-      var arr = getMulti(field);
-      box.innerHTML = arr.map(function (s, i) {
-        return '<span class="multi-chip" data-i="' + i + '" title="悬停/点击查看说明">' + esc(s) +
-          '<span class="mc-del" data-i="' + i + '">×</span></span>';
-      }).join('');
-      Array.prototype.forEach.call(box.querySelectorAll('.multi-chip'), function (el) {
-        el.addEventListener('mouseenter', function () {
-          var term = arr[Number(el.dataset.i)];
-          if (popType === 'treatment') showTreatPop(el, term);
-          else showPop(el, term);
-        });
-        el.addEventListener('mouseleave', scheduleHidePop);
-        el.addEventListener('click', function (e) {
-          e.stopPropagation();
-          var term = arr[Number(el.dataset.i)];
-          if (popType === 'treatment') showTreatPop(el, term);
-          else showPop(el, term);
-        });
-      });
-      Array.prototype.forEach.call(box.querySelectorAll('.mc-del'), function (el) {
-        el.onclick = function (e) {
-          e.stopPropagation();
-          arr.splice(Number(el.dataset.i), 1);
-          setMulti(field, arr);
-          renderMulti(boxId, field, popType);
-        };
-      });
-    }
-    function addMulti(boxId, field, popType, value) {
-      value = (value || '').trim();
-      if (!value) return;
-      var arr = getMulti(field);
-      if (arr.indexOf(value) < 0) arr.push(value);
-      setMulti(field, arr);
-      renderMulti(boxId, field, popType);
-    }
-
-    // 通用联想下拉
     function bindSuggest(input, results, searchFn, itemHTML, onPick) {
       input.addEventListener('input', function () {
         var q = input.value.trim().toLowerCase();
         if (!q) { results.classList.add('hidden'); return; }
-        var items = searchFn(q).slice(0, 8);
+        var found = searchFn(q);
+        var items = found.slice(0, 20);
         if (!items.length) { results.classList.add('hidden'); return; }
-        results.innerHTML = items.map(itemHTML).join('');
+        results.innerHTML = items.map(itemHTML).join('') +
+          (found.length > items.length ? '<div class="q-more">共 ' + found.length + ' 条，继续输入可缩小范围</div>' : '');
         results.classList.remove('hidden');
         Array.prototype.forEach.call(results.querySelectorAll('.q-item'), function (el) {
           el.onmousedown = function (e) {
@@ -1409,7 +1772,7 @@
       });
     }
 
-    // 旧数据迁移：独立"辨证"字段并入"中医诊断/辨证"
+    // 旧数据迁移：独立"辨证"字段并入统一诊断
     if (v.syndrome) {
       var synParts = v.syndrome.split('、').map(function (s) { return s.trim(); }).filter(Boolean);
       var tcmParts = (v.tcmDiagnosis || '').split('、').map(function (s) { return s.trim(); }).filter(Boolean);
@@ -1418,21 +1781,112 @@
       v.syndrome = '';
       persist();
     }
+    v.diagnosisKinds = v.diagnosisKinds || {};
+    v.diagnosisOrder = Array.isArray(v.diagnosisOrder) ? v.diagnosisOrder : [];
 
-    // 中医诊断/辨证：病名与证型同一联想框；西医病名会标注中医归属（严谨区分）
-    function allDiseases() { return vis(DISEASES, 'diseases').concat(customKB.diseases); }
+    function allDiseases() { return allDiseaseEntries(); }
     var ALL_SYNDROMES = [];
+    var seenSyndromes = {};
     allDiseases().forEach(function (d) {
       (d.syndromes || []).forEach(function (s) {
-        ALL_SYNDROMES.push({ name: s.name, py: s.py || toPy(s.name) || '', treatment: s.treatment || '', disease: d.name });
+        if (seenSyndromes[s.name]) return;
+        seenSyndromes[s.name] = true;
+        ALL_SYNDROMES.push({ name: s.name, py: s.py || toPy(s.name) || '', treatment: s.treatment || '', disease: d.name, pending: s.pending });
       });
     });
     allIndependentSyndromes().forEach(function (s) {
-      if (ALL_SYNDROMES.some(function (x) { return x.name === s.name; })) return;
-      ALL_SYNDROMES.push({ name: s.name, py: s.py || toPy(s.name) || '', treatment: s.treatment || '', disease: s.cat || '中医诊断学' });
+      if (seenSyndromes[s.name]) return;
+      seenSyndromes[s.name] = true;
+      ALL_SYNDROMES.push({ name: s.name, py: s.py || toPy(s.name) || '', treatment: s.treatment || '', disease: s.cat || '中医诊断学', pending: s.pending });
     });
-    function isWesternName(name) {
-      return allWesternEntries().some(function (w) { return w.name === name; });
+    function inferDiagnosisKind(name) {
+      if (v.diagnosisKinds[name]) return v.diagnosisKinds[name];
+      if (allWesternEntries().some(function (w) { return w.name === name; })) return 'W';
+      if (ALL_SYNDROMES.some(function (s) { return s.name === name; })) return 'S';
+      return 'D';
+    }
+    function getDiagnoses() {
+      var existing = diagnosisList(v);
+      var arr = v.diagnosisOrder.filter(function (name) { return existing.indexOf(name) >= 0; });
+      existing.forEach(function (name) { if (arr.indexOf(name) < 0) arr.push(name); });
+      return arr;
+    }
+    function setDiagnoses(arr) {
+      var tcm = [], western = [];
+      v.diagnosisOrder = arr.slice();
+      arr.forEach(function (name) {
+        if (inferDiagnosisKind(name) === 'W') western.push(name);
+        else tcm.push(name);
+      });
+      v.tcmDiagnosis = tcm.join('、');
+      v.westernDiagnosis = western.join('、');
+      v.syndrome = '';
+      markDirty();
+      onContentChange('tcmDiagnosis');
+    }
+    function diagnosisPending(name) {
+      var d = allDiseases().filter(function (x) { return x.name === name; })[0];
+      var s = ALL_SYNDROMES.filter(function (x) { return x.name === name; })[0];
+      var w = allWesternEntries().filter(function (x) { return x.name === name; })[0];
+      return !!((d && d.pending) || (s && s.pending) || (w && w.pending));
+    }
+    function renderDiagnoses() {
+      var box = document.getElementById('diagMulti');
+      var arr = getDiagnoses();
+      box.innerHTML = arr.map(function (name, i) {
+        var kind = inferDiagnosisKind(name);
+        var label = diagnosisPending(name) ? '待' : ({ W: '西', S: '证', D: '病' }[kind] || '病');
+        return '<span class="multi-chip' + (isFavoriteTerm(name) ? ' favorite-term' : '') + '" data-i="' + i + '" title="悬停/点击查看或编辑说明"><span class="diag-kind">' + label + '</span>' + esc(name) +
+          '<span class="mc-del" data-i="' + i + '">×</span></span>';
+      }).join('');
+      Array.prototype.forEach.call(box.querySelectorAll('.multi-chip'), function (el) {
+        el.addEventListener('mouseenter', function () { showPop(el, arr[Number(el.dataset.i)]); });
+        el.addEventListener('mouseleave', scheduleHidePop);
+        el.addEventListener('click', function (e) {
+          e.stopPropagation();
+          showPop(el, arr[Number(el.dataset.i)]);
+        });
+      });
+      Array.prototype.forEach.call(box.querySelectorAll('.mc-del'), function (el) {
+        el.onclick = function (e) {
+          e.stopPropagation();
+          arr.splice(Number(el.dataset.i), 1);
+          setDiagnoses(arr);
+          renderDiagnoses();
+        };
+      });
+    }
+    function ensurePendingKnowledge(name, kind) {
+      var exists = allDiseases().some(function (x) { return x.name === name; }) ||
+        ALL_SYNDROMES.some(function (x) { return x.name === name; }) ||
+        allWesternEntries().some(function (x) { return x.name === name; });
+      if (exists) return;
+      if (kind === 'S') {
+        customKB.syndromes.push({ name: name, py: toPy(name) || '', cat: '临床待补充', symptoms: '', tongue: '', pulse: '', treatment: '', formulas: '', note: '由病例录入，待补充证候表现、病因病机及辨证要点。', source: '病例录入，待人工或 AI 审核补充', pending: true });
+        ALL_SYNDROMES.push({ name: name, py: toPy(name) || '', treatment: '', disease: '临床待补充', pending: true });
+      } else {
+        customKB.diseases.push({ name: name, py: toPy(name) || '', cat: '临床待补充', alias: '', syndromes: [], note: '由病例录入，待补充诊断要点、病因病机及鉴别内容。', source: '病例录入，待人工或 AI 审核补充', pending: true });
+      }
+      customKB[kind === 'S' ? 'syndromes' : 'diseases'] = mergeKB([customKB[kind === 'S' ? 'syndromes' : 'diseases']], kind === 'S' ? 'syndromes' : 'diseases');
+      persistKB();
+      TERM_INDEX = null;
+      TREAT_INDEX = null;
+      toast('已保存，并加入知识库「待补充」');
+    }
+    function addDiagnosis(name, kind) {
+      name = (name || '').trim().replace(/[、\n]/g, '');
+      if (!name) return;
+      if (!kind) {
+        if (allWesternEntries().some(function (w) { return w.name === name; })) kind = 'W';
+        else if (ALL_SYNDROMES.some(function (s) { return s.name === name; })) kind = 'S';
+        else kind = name.indexOf('证') >= 0 ? 'S' : 'D';
+      }
+      v.diagnosisKinds[name] = kind;
+      ensurePendingKnowledge(name, kind);
+      var arr = getDiagnoses();
+      if (arr.indexOf(name) < 0) arr.push(name);
+      setDiagnoses(arr);
+      renderDiagnoses();
     }
     bindSuggest(
       document.getElementById('diagInput'),
@@ -1441,48 +1895,35 @@
         var items = [];
         allDiseases().forEach(function (d) {
           var py = d.py || toPy(d.name) || '';
-          if ((py && py.indexOf(q) === 0) || d.name.toLowerCase().indexOf(q) >= 0 ||
-            (d.alias && d.alias.indexOf(q) >= 0)) items.push({ kind: 'D', data: d });
+          var aliasMatch = d.alias && d.alias.toLowerCase().indexOf(q) >= 0;
+          var score = suggestionScore(d.name, py, q);
+          if (score < 5 || aliasMatch) items.push({ kind: 'D', data: d, score: aliasMatch && score >= 5 ? 5 : score });
         });
         ALL_SYNDROMES.forEach(function (s) {
-          if ((s.py && s.py.indexOf(q) === 0) || s.name.indexOf(q) >= 0) items.push({ kind: 'S', data: s });
+          var score = suggestionScore(s.name, s.py, q);
+          if (score < 5) items.push({ kind: 'S', data: s, score: score });
         });
-        return items;
+        allWesternEntries().forEach(function (w) {
+          var score = suggestionScore(w.name, w.py || toPy(w.name) || '', q);
+          if (score < 5) items.push({ kind: 'W', data: w, score: score });
+        });
+        return items.sort(function (a, b) { return a.score - b.score || a.data.name.length - b.data.name.length; });
       },
       function (it, i) {
+        if (it.kind === 'W') {
+          return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">西</span>' + esc(it.data.name) + '</div><div class="sub">' + esc(it.data.brief || '') + '</div></div>';
+        }
         if (it.kind === 'S') {
-          return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">证</span>' + esc(it.data.name) + '</div>' +
+          return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">' + (it.data.pending ? '待' : '证') + '</span>' + esc(it.data.name) + '</div>' +
             '<div class="sub">' + esc(it.data.disease + (it.data.treatment ? ' · 治法：' + it.data.treatment : '')) + '</div></div>';
         }
         var d = it.data;
-        var sub = isWesternName(d.name) && d.alias
-          ? '西医病名 · 中医归属：' + d.alias
-          : ((d.syndromes || []).map(function (s) { return s.name; }).join('、') || d.alias || '');
-        return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">' + (isWesternName(d.name) ? '西→中' : '病') + '</span>' + esc(d.name) + '</div>' +
-          '<div class="sub">' + esc(sub) + '</div></div>';
+        var sub = (d.syndromes || []).map(function (s) { return s.name; }).join('、') || d.alias || d.note || '';
+        return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">' + (d.pending ? '待' : '病') + '</span>' + esc(d.name) + '</div><div class="sub">' + esc(sub) + '</div></div>';
       },
       function (it) {
-        var name = it ? (it.kind === 'S' ? it.data.name : it.data.name) : document.getElementById('diagInput').value;
-        addMulti('tcmMulti', 'tcmDiagnosis', 'disease', name);
-      }
-    );
-
-    // 西医诊断
-    bindSuggest(
-      document.getElementById('wdiagInput'),
-      document.getElementById('wdiagResults'),
-      function (q) {
-        return allWesternEntries().filter(function (w) {
-          var py = w.py || toPy(w.name) || '';
-          return (py && py.indexOf(q) === 0) || w.name.toLowerCase().indexOf(q) >= 0;
-        });
-      },
-      function (w, i) {
-        return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">西</span>' + esc(w.name) + '</div>' +
-          '<div class="sub">' + esc(w.brief || '') + '</div></div>';
-      },
-      function (w) {
-        addMulti('wdMulti', 'westernDiagnosis', 'western', w ? w.name : document.getElementById('wdiagInput').value);
+        if (it) addDiagnosis(it.data.name, it.kind);
+        else addDiagnosis(document.getElementById('diagInput').value, null);
       }
     );
 
@@ -1509,7 +1950,7 @@
       function (q) {
         return ALL_TREATMENTS.filter(function (t) {
           return (t.py && t.py.indexOf(q) === 0) || t.name.indexOf(q) >= 0;
-        });
+        }).sort(function (a, b) { return suggestionScore(a.name, a.py, q) - suggestionScore(b.name, b.py, q); });
       },
       function (t, i) {
         return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">治</span>' + esc(t.name) + '</div>' +
@@ -1534,8 +1975,7 @@
       markDirty();
     });
 
-    renderMulti('tcmMulti', 'tcmDiagnosis', 'disease');
-    renderMulti('wdMulti', 'westernDiagnosis', 'western');
+    renderDiagnoses();
 
     // ===== 病情记录模板保护（回滚式：动到固定行标题就恢复上一步） =====
     var condTa = document.getElementById('conditionTa');
@@ -1569,6 +2009,8 @@
       }
       growTa();
       v.condition = condTa.value;
+      var menstrualLine = v.condition.match(/(?:^|\n)月经史：([^\n]*)/);
+      v.menstrualHistory = menstrualLine ? menstrualLine[1].trim() : '';
       markDirty();
       onContentChange('condition');
     });
@@ -1578,6 +2020,7 @@
     var herbGrid = document.getElementById('herbGrid');
     var pairRow = document.getElementById('pairRow');
     var tempRow = document.getElementById('tempRow');
+    var formulaHerbCache = {};
 
     // 按"去前缀后的药名"去重（如 炙甘草 与 甘草 视为同一味）
     function herbBaseName(name) {
@@ -1641,17 +2084,21 @@
         pairRow.innerHTML = pairs.length
           ? '<div class="sugg-label">对药（悬停/点击看方解）：</div><div class="term-strip">' +
             pairs.map(function (pr, i) {
-              return '<span class="pair-chip" data-i="' + i + '">' + esc(pr.a) + '·' + esc(pr.b) + '</span>';
+              return '<span class="pair-chip' + (isFavorite('pairs', pairName(pr)) ? ' favorite-term' : '') + '" data-i="' + i + '">' + esc(pr.a) + '·' + esc(pr.b) + '</span>';
             }).join('') + '</div>'
           : '';
         Array.prototype.forEach.call(pairRow.querySelectorAll('.pair-chip'), function (el) {
-          el.addEventListener('mouseenter', function () {
-            showPopRaw(el, popContent('pair', pairs[Number(el.dataset.i)]));
-          });
+          function showPairEditorPop() {
+            var pr = pairs[Number(el.dataset.i)];
+            showPopRaw(el, popContent('pair', pr));
+            addPopFavorite('pairs', pairName(pr), el);
+            addPopEdit(function () { openQuickKnowledgeEditor('pair', pr, null, false); });
+          }
+          el.addEventListener('mouseenter', showPairEditorPop);
           el.addEventListener('mouseleave', scheduleHidePop);
           el.addEventListener('click', function (e) {
             e.stopPropagation();
-            showPopRaw(el, popContent('pair', pairs[Number(el.dataset.i)]));
+            showPairEditorPop();
           });
         });
       }
@@ -1679,39 +2126,217 @@
       }
     }
 
-    function renderHerbs() {
+    var dragChip = null;
+    var dragClone = null;
+    function herbGridEl() { return herbGrid.querySelector('.herb-grid'); }
+    function herbChips() {
+      var grid = herbGridEl();
+      return grid ? Array.prototype.slice.call(grid.querySelectorAll('.herb-chip')) : [];
+    }
+    function animateHerbPositions(before) {
+      if (dragClone) return;
+      herbChips().forEach(function (el) {
+        if (el === dragChip || !el.animate) return;
+        var old = before.get(el);
+        if (!old) return;
+        var nowRect = el.getBoundingClientRect();
+        var dx = old.left - nowRect.left, dy = old.top - nowRect.top;
+        if (dx || dy) el.animate([
+          { transform: 'translate(' + dx + 'px,' + dy + 'px)' },
+          { transform: 'translate(0,0)' }
+        ], { duration: 170, easing: 'ease-out' });
+      });
+    }
+    function moveDraggedChip(target, after) {
+      var grid = herbGridEl();
+      if (!grid || !dragChip || !target || target === dragChip) return;
+      var reference = after ? target.nextSibling : target;
+      if (reference === dragChip) return;
+      var before = dragClone ? null : new Map(herbChips().map(function (el) { return [el, el.getBoundingClientRect()]; }));
+      grid.insertBefore(dragChip, reference);
+      if (before) animateHerbPositions(before);
+    }
+    function finishHerbDrag(orderedOverride) {
+      if (dragClone) dragClone.remove();
+      dragClone = null;
+      if (!dragChip) { dragChip = null; return; }
+      var original = v.herbs.slice();
+      var ordered = orderedOverride || herbChips().map(function (el) { return original[Number(el.dataset.i)]; }).filter(Boolean);
+      dragChip = null;
+      if (ordered.length === original.length) v.herbs = ordered;
+      markDirty();
+      renderHerbs(true);
+    }
+    function bindHerbDrag(chip) {
+      chip.addEventListener('dragstart', function (e) {
+        if (!herbEditMode || e.target.closest('input, button')) { e.preventDefault(); return; }
+        dragChip = chip;
+        chip.classList.add('dragging');
+        herbGridEl().classList.add('drag-active');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/plain', chip.dataset.i);
+      });
+      chip.addEventListener('dragover', function (e) {
+        if (!dragChip || dragChip === chip) return;
+        e.preventDefault();
+        e.stopPropagation();
+        var r = chip.getBoundingClientRect();
+        moveDraggedChip(chip, e.clientX > r.left + r.width / 2);
+      });
+      chip.addEventListener('drop', function (e) { e.preventDefault(); e.stopPropagation(); finishHerbDrag(); });
+      chip.addEventListener('dragend', finishHerbDrag);
+      chip.addEventListener('pointerdown', function (e) {
+        if (e.pointerType === 'mouse' || !herbEditMode || e.target.closest('input, button')) return;
+        var startX = e.clientX, startY = e.clientY, active = false;
+        var offsetX, offsetY;
+        function positionClone(x, y) {
+          if (!dragClone) return;
+          dragClone.style.transform = 'translate3d(' + (x - offsetX) + 'px,' + (y - offsetY) + 'px,0) scale(1.03)';
+        }
+        function activate() {
+          active = true;
+          dragChip = chip;
+          var rect = chip.getBoundingClientRect();
+          offsetX = startX - rect.left;
+          offsetY = startY - rect.top;
+          dragClone = chip.cloneNode(true);
+          dragClone.classList.add('herb-drag-clone');
+          dragClone.style.width = rect.width + 'px';
+          dragClone.style.height = rect.height + 'px';
+          document.body.appendChild(dragClone);
+          positionClone(startX, startY);
+          chip.classList.add('dragging');
+          herbGridEl().classList.add('drag-active');
+          try { chip.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+        var timer = setTimeout(activate, 180);
+        var frame = 0, lastX = 0, lastY = 0, lastTarget = null, lastAfter = null;
+        function processMove() {
+          frame = 0;
+          if (!active || !dragChip || !herbGridEl()) return;
+          var under = document.elementFromPoint(lastX, lastY);
+          var target = under && under.closest ? under.closest('.herb-chip') : null;
+          if (target === dragChip || !target || !herbGridEl().contains(target)) target = null;
+          if (target !== lastTarget) {
+            if (lastTarget) lastTarget.classList.remove('drop-target');
+            lastTarget = target;
+            if (lastTarget) lastTarget.classList.add('drop-target');
+          }
+          if (target) {
+            var r = target.getBoundingClientRect();
+            lastAfter = lastX > r.left + r.width / 2;
+          }
+          if (lastY < 90) window.scrollBy(0, -8);
+          else if (lastY > window.innerHeight - 90) window.scrollBy(0, 8);
+        }
+        function onMove(ev) {
+          if (!active) {
+            if (Math.abs(ev.clientX - startX) > 9 || Math.abs(ev.clientY - startY) > 9) clearTimeout(timer);
+            return;
+          }
+          ev.preventDefault();
+          lastX = ev.clientX;
+          lastY = ev.clientY;
+          positionClone(lastX, lastY);
+          if (!frame) frame = requestAnimationFrame(processMove);
+        }
+        function cleanup() {
+          clearTimeout(timer);
+          if (frame) cancelAnimationFrame(frame);
+          frame = 0;
+          chip.removeEventListener('pointermove', onMove);
+          chip.removeEventListener('pointerup', onUp);
+          chip.removeEventListener('pointercancel', onUp);
+        }
+        function onUp(ev) {
+          cleanup();
+          if (!active) return;
+          ev.preventDefault();
+          try { chip.releasePointerCapture(e.pointerId); } catch (_) {}
+          var ordered = null;
+          if (lastTarget && lastTarget.isConnected) {
+            var from = Number(chip.dataset.i), targetIndex = Number(lastTarget.dataset.i);
+            ordered = v.herbs.slice();
+            var moved = ordered.splice(from, 1)[0];
+            var to = targetIndex;
+            if (from < targetIndex) to--;
+            if (lastAfter) to++;
+            ordered.splice(to, 0, moved);
+            lastTarget.classList.remove('drop-target');
+          }
+          finishHerbDrag(ordered);
+        }
+        chip.addEventListener('pointermove', onMove, { passive: false });
+        chip.addEventListener('pointerup', onUp);
+        chip.addEventListener('pointercancel', onUp);
+      });
+    }
+
+    function renderHerbs(skipAnalysis) {
+      var editBtn = document.getElementById('herbEditBtn');
+      editBtn.textContent = herbEditMode ? '完成' : '编辑药块';
+      editBtn.classList.toggle('active', herbEditMode);
+      document.getElementById('herbEditHint').classList.toggle('hidden', !herbEditMode);
       if (!v.herbs.length) {
         herbGrid.innerHTML = '<p class="hint mt8">尚未添加药物。在上方输入药名或方名即可生成药块。</p>';
-        renderPairsAndTemp();
+        if (!skipAnalysis) {
+          renderPairsAndTemp();
+          renderFormulaSources();
+        }
         return;
       }
-      var h = '<div class="herb-grid">';
+      var h = '<div class="herb-grid' + (herbEditMode ? ' editing' : '') + '">';
       v.herbs.forEach(function (hb, i) {
-        h += '<div class="herb-chip">' +
-          '<span class="hc-del" data-i="' + i + '" title="删除">×</span>' +
+        var entry = findHerb(hb.name);
+        var favorite = isFavorite('herbs', hb.name) || !!(entry && entry.parent && isFavorite('herbs', entry.parent));
+        h += '<div class="herb-chip' + (herbEditMode ? ' editing' : '') + (favorite ? ' favorite-term' : '') + '" data-i="' + i + '"' + (herbEditMode ? ' draggable="true" title="按住拖动排序"' : '') + '>' +
+          (herbEditMode ? '<button class="hc-del" data-i="' + i + '" title="删除此药">×</button>' : '') +
           '<span class="hc-usage' + (hb.usage ? '' : ' empty') + '" data-i="' + i + '" title="点击选择煎服法">' + esc(hb.usage || '用法') + '</span>' +
-          '<div class="hc-name" data-i="' + i + '" title="悬停/点击查看药性">' + esc(hb.name) + '</div>' +
-          '<div class="hc-dose-row"><input class="hc-dose" data-i="' + i + '" value="' + esc(hb.dose) + '" placeholder="量" inputmode="decimal"><span class="hc-unit">g</span></div>' +
+          (herbEditMode
+            ? '<input class="hc-name-edit" data-i="' + i + '" value="' + esc(hb.name) + '" aria-label="修改药名" title="输入新药名，失焦或回车确认">'
+            : '<div class="hc-name" data-i="' + i + '" title="悬停/点击查看或编辑药性">' + esc(hb.name) + '</div>') +
+          '<div class="hc-dose-static">' + esc(hb.dose || '—') + (hb.dose ? '<span>g</span>' : '') + '</div>' +
           '</div>';
       });
       h += '</div>';
       herbGrid.innerHTML = h;
-
-      Array.prototype.forEach.call(herbGrid.querySelectorAll('.hc-dose'), function (el) {
-        el.addEventListener('input', function () {
-          var cleaned = el.value.replace(/[^\d.]/g, '');
-          if (cleaned !== el.value) el.value = cleaned;
-          v.herbs[Number(el.dataset.i)].dose = cleaned;
-          markDirty();
-          renderPairsAndTemp();
-        });
+      var grid = herbGridEl();
+      grid.addEventListener('dragover', function (e) {
+        if (!dragChip || e.target !== grid) return;
+        e.preventDefault();
+        var before = new Map(herbChips().map(function (el) { return [el, el.getBoundingClientRect()]; }));
+        grid.appendChild(dragChip);
+        animateHerbPositions(before);
       });
+      grid.addEventListener('drop', function (e) { e.preventDefault(); finishHerbDrag(); });
+      herbChips().forEach(bindHerbDrag);
+
       Array.prototype.forEach.call(herbGrid.querySelectorAll('.hc-del'), function (el) {
         el.onclick = function () {
           v.herbs.splice(Number(el.dataset.i), 1);
           markDirty();
           renderHerbs();
         };
+      });
+      Array.prototype.forEach.call(herbGrid.querySelectorAll('.hc-name-edit'), function (el) {
+        function replaceHerb() {
+          var i = Number(el.dataset.i), raw = el.value.trim();
+          if (!raw || raw === v.herbs[i].name) { renderHerbs(); return; }
+          var entry = allHerbEntries().filter(function (h) { return h.name === raw; })[0] || findHerb(raw);
+          var name = entry ? entry.name : raw;
+          var duplicate = v.herbs.some(function (h, j) { return j !== i && herbBaseName(h.name) === herbBaseName(name); });
+          if (duplicate) { toast('方中已有「' + name + '」，不能重复添加'); renderHerbs(); return; }
+          v.herbs[i].name = name;
+          if (entry) {
+            v.herbs[i].dose = doseToGrams(entry.dosage || '', name);
+            v.herbs[i].usage = herbUsage(name);
+          }
+          markDirty();
+          renderHerbs();
+          if (!entry) toast('已替换药名；该药暂未收录，可在知识库中补充');
+        }
+        el.addEventListener('change', replaceHerb);
+        el.addEventListener('keydown', function (e) { if (e.key === 'Enter') { e.preventDefault(); el.blur(); } });
       });
       Array.prototype.forEach.call(herbGrid.querySelectorAll('.hc-usage'), function (el) {
         el.onclick = function (e) {
@@ -1730,8 +2355,19 @@
           showHerbPop(el, v.herbs[Number(el.dataset.i)].name);
         });
       });
-      renderPairsAndTemp();
+      if (!skipAnalysis) {
+        renderPairsAndTemp();
+        renderFormulaSources();
+      }
     }
+    document.getElementById('herbEditBtn').onclick = function () {
+      if (dragClone) dragClone.remove();
+      dragClone = null;
+      dragChip = null;
+      herbEditMode = !herbEditMode;
+      hidePop();
+      renderHerbs(true);
+    };
     // 煎服法选择菜单
     var USAGE_MENU = ['先煎', '后下', '包煎', '烊化', '冲服', '另煎', '捣碎', '泡服', '无'];
     function showUsageMenu(anchorEl, idx) {
@@ -1788,6 +2424,82 @@
     }
     refreshNoteFormulas();
 
+    function sourceHerbName(name) {
+      var h = findHerb(name);
+      return h && h.parent ? h.parent : (h ? h.name : name);
+    }
+    function formulaSourceHerbs(f) {
+      if (formulaHerbCache[f.name]) return formulaHerbCache[f.name];
+      var out = [];
+      parseComposition((f.composition || '').replace(/[、，,；;]/g, ' ')).forEach(function (h) {
+        var name = sourceHerbName(h.name);
+        if (name && out.indexOf(name) < 0) out.push(name);
+      });
+      formulaHerbCache[f.name] = out;
+      return out;
+    }
+    function formulaHerbWeight(name) {
+      if (name === '人参') return 0.15;
+      if (['生姜', '干姜', '炮姜', '大枣', '红枣'].indexOf(name) >= 0) return 0.2;
+      if (name === '甘草') return 0.25;
+      return 1;
+    }
+    function weightedHerbCount(herbs) {
+      return herbs.reduce(function (sum, name) { return sum + formulaHerbWeight(name); }, 0);
+    }
+    function inferFormulaSources() {
+      var current = [];
+      v.herbs.forEach(function (h) {
+        var name = sourceHerbName(h.name);
+        if (name && current.indexOf(name) < 0) current.push(name);
+      });
+      if (current.length < 2) return [];
+      var currentWeight = weightedHerbCount(current);
+      return allFormulaEntries().map(function (f) {
+        var herbs = formulaSourceHerbs(f);
+        var matched = herbs.filter(function (name) { return current.indexOf(name) >= 0; });
+        var matchedWeight = weightedHerbCount(matched);
+        var totalWeight = weightedHerbCount(herbs);
+        var coverage = totalWeight ? matchedWeight / totalWeight : 0;
+        return { data: f, herbs: herbs, matched: matched, coverage: coverage,
+          score: Math.round((coverage * 0.75 + (currentWeight ? matchedWeight / currentWeight : 0) * 0.25) * 100) };
+      }).filter(function (m) {
+        return m.herbs.length >= 2 && m.matched.length >= 2 && m.coverage >= 0.4;
+      }).sort(function (a, b) {
+        return b.score - a.score || b.matched.length - a.matched.length || a.herbs.length - b.herbs.length;
+      }).slice(0, 8);
+    }
+    function renderFormulaSources() {
+      var row = document.getElementById('formulaSourceRow');
+      if (!row) return;
+      var matches = inferFormulaSources();
+      if (!matches.length) {
+        row.innerHTML = v.herbs.length >= 2 ? '<div class="hint mt8">可能来源方剂：暂未发现药味重合度足够的传统方剂。</div>' : '';
+        return;
+      }
+      row.innerHTML = '<div class="sugg-label">可能由以下传统方剂化裁（弱化人参、姜、枣、甘草权重；最多 8 方，仅供学习核对）：</div>' +
+        '<div class="term-strip">' + matches.map(function (m, i) {
+          return '<span class="term-chip formula-source-chip" data-source-i="' + i + '">' + esc(m.data.name) +
+            '<small>' + m.matched.length + '/' + m.herbs.length + '味</small></span>';
+        }).join('') + '</div>';
+      Array.prototype.forEach.call(row.querySelectorAll('.formula-source-chip'), function (el) {
+        function showSource() {
+          var m = matches[Number(el.dataset.sourceI)];
+          var missing = m.herbs.filter(function (name) { return m.matched.indexOf(name) < 0; });
+          showPopRaw(el, '<div class="kp-term">药味重合度 ' + m.score + '% · 仅为来源推测</div>' +
+            '<div class="kp-row"><b>重合药味</b>　' + esc(m.matched.join('、')) + '</div>' +
+            (missing.length ? '<div class="kp-row"><b>原方未用</b>　' + esc(missing.join('、')) + '</div>' : '') +
+            popContent('formula', m.data));
+          addPopFavorite('formulas', m.data.name, el);
+          addPopEdit(function () { openQuickKnowledgeEditor('formula', m.data, null, false); });
+        }
+        el.addEventListener('mouseenter', showSource);
+        el.addEventListener('mouseleave', scheduleHidePop);
+        el.addEventListener('click', function (e) { e.stopPropagation(); showSource(); });
+      });
+    }
+    renderFormulaSources();
+
     // 旧数据剂量统一为克数（一次性迁移）
     var doseMigrated = false;
     v.herbs.forEach(function (hb) {
@@ -1808,21 +2520,28 @@
 
     var herbInput = document.getElementById('herbInput');
     var herbResults = document.getElementById('herbResults');
-    function allHerbs() { return vis(HERBS, 'herbs').concat(customKB.herbs); }
-    function allFormulas() { return vis(FORMULAS, 'formulas').concat(customKB.formulas); }
+    function allHerbs() { return allHerbEntries(); }
+    function allFormulas() { return allFormulaEntries(); }
     herbInput.addEventListener('input', function () {
       var q = herbInput.value.trim().toLowerCase();
       if (!q) { herbResults.classList.add('hidden'); return; }
-      var items = [];
+      var found = [];
       allFormulas().forEach(function (f) {
         var py = f.py || toPy(f.name) || '';
-        if ((py && py.indexOf(q) === 0) || f.name.indexOf(q) >= 0) items.push({ kind: 'F', data: f });
+        var score = suggestionScore(f.name, py, q);
+        if (score < 5) found.push({ kind: 'F', data: f, score: score });
       });
       allHerbs().forEach(function (hb) {
         var py = hb.py || toPy(hb.name) || '';
-        if ((py && py.indexOf(q) === 0) || hb.name.indexOf(q) >= 0) items.push({ kind: 'H', data: hb });
+        var score = suggestionScore(hb.name, py, q);
+        if (score < 5) found.push({ kind: 'H', data: hb, score: score });
       });
-      items = items.slice(0, 8);
+      var initials = /^[a-z]+$/.test(q);
+      found.sort(function (a, b) {
+        if (initials && a.kind !== b.kind) return a.kind === 'H' ? -1 : 1;
+        return a.score - b.score || a.data.name.length - b.data.name.length || a.data.name.localeCompare(b.data.name, 'zh-CN');
+      });
+      var items = found.slice(0, 20);
       if (!items.length) { herbResults.classList.add('hidden'); return; }
       herbResults.innerHTML = items.map(function (it, i) {
         if (it.kind === 'F') {
@@ -1832,7 +2551,7 @@
         return '<div class="q-item" data-i="' + i + '"><div class="t"><span class="tag">' + (it.data.parent ? '炮' : '药') + '</span>' + esc(it.data.name) +
           (it.data.dosage ? ' ' + esc(it.data.dosage) : '') + (herbUsage(it.data.name) ? '（' + herbUsage(it.data.name) + '）' : '') + '</div>' +
           '<div class="sub">' + esc((it.data.parent ? it.data.parent + ' · ' + (it.data.processing || '炮制品') + ' · ' : '') + (it.data.effect || '')) + '</div></div>';
-      }).join('');
+      }).join('') + (found.length > items.length ? '<div class="q-more">共 ' + found.length + ' 条，继续输入可缩小范围</div>' : '');
       herbResults.classList.remove('hidden');
       Array.prototype.forEach.call(herbResults.querySelectorAll('.q-item'), function (el) {
         el.onmousedown = function (e) {
@@ -1859,9 +2578,346 @@
       setTimeout(function () { herbResults.classList.add('hidden'); }, 150);
     });
 
+    function renderNoteImages() {
+      var grid = document.getElementById('noteImageGrid');
+      grid.innerHTML = v.noteImages.map(function (img, i) {
+        return '<span class="note-thumb"><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '备注图片') + '" data-image-i="' + i + '">' +
+          '<button class="note-image-del" data-image-i="' + i + '" title="删除图片">×</button></span>';
+      }).join('');
+      Array.prototype.forEach.call(grid.querySelectorAll('img'), function (el) {
+        el.onclick = function () {
+          var img = v.noteImages[Number(el.dataset.imageI)];
+          var viewer = document.createElement('div');
+          viewer.className = 'image-viewer';
+          viewer.innerHTML = '<button class="secondary" aria-label="关闭">关闭</button><img src="' + esc(img.dataUrl) + '" alt="' + esc(img.name || '备注图片') + '">';
+          document.body.appendChild(viewer);
+          viewer.onclick = function () { viewer.remove(); };
+        };
+      });
+      Array.prototype.forEach.call(grid.querySelectorAll('.note-image-del'), function (el) {
+        el.onclick = function () {
+          uiConfirm('删除这张备注图片？', function () {
+            v.noteImages.splice(Number(el.dataset.imageI), 1);
+            markDirty();
+            renderNoteImages();
+          });
+        };
+      });
+    }
+    function compressNoteImage(file, done) {
+      if (!file.type || file.type.indexOf('image/') !== 0) { toast('请选择图片文件'); done(); return; }
+      var url = URL.createObjectURL(file);
+      var image = new Image();
+      function finish(dataUrl) {
+        URL.revokeObjectURL(url);
+        if (dataUrl) {
+          v.noteImages.push({ id: uid(), name: file.name || '备注图片', dataUrl: dataUrl });
+          markDirty();
+          renderNoteImages();
+        }
+        done();
+      }
+      image.onload = function () {
+        try {
+          var scale = Math.min(1, 1280 / Math.max(image.naturalWidth, image.naturalHeight));
+          var canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+          var ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#fff';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+          var dataUrl = canvas.toDataURL('image/jpeg', 0.78);
+          if (dataUrl.length > 700000) dataUrl = canvas.toDataURL('image/jpeg', 0.58);
+          finish(dataUrl);
+        } catch (e) { toast('图片压缩失败，请换一张图片重试'); finish(''); }
+      };
+      image.onerror = function () { toast('无法读取此图片格式，请转换为 JPG 或 PNG'); finish(''); };
+      image.src = url;
+    }
+    document.getElementById('addNoteImageBtn').onclick = function () { document.getElementById('noteImageInput').click(); };
+    document.getElementById('noteImageInput').onchange = function () {
+      var input = this, files = Array.prototype.slice.call(input.files || []), i = 0;
+      input.value = '';
+      function next() {
+        if (i >= files.length) return;
+        compressNoteImage(files[i++], next);
+      }
+      next();
+    };
+    renderNoteImages();
+
     // 初次渲染：已有内容时识别词条与治法推荐（不自动弹窗）
     refreshTerms(null);
     refreshTreatment();
+  }
+
+  // ---------- 视图：完整病例 ----------
+  var archiveState = { dateMode: 'calendar', selectedDate: '', startDate: '', endDate: '', calendarMonth: '', q: '' };
+  var archiveNavigation = { active: false, restore: false, scroll: 0 };
+  window.addEventListener('scroll', function () {
+    if ((location.hash || '').indexOf('#/archive') === 0) {
+      archiveNavigation.active = true;
+      archiveNavigation.scroll = window.scrollY;
+    }
+  }, { passive: true });
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  function archiveRecords() {
+    var records = [];
+    patients.forEach(function (p) {
+      (p.visits || []).slice().sort(function (a, b) {
+        return String(a.visitDate || '').localeCompare(String(b.visitDate || '')) || (a.updatedAt || 0) - (b.updatedAt || 0);
+      }).forEach(function (v, i) { records.push({ patient: p, visit: v, sequence: i + 1 }); });
+    });
+    return records;
+  }
+  function archiveFormulaNames(v) {
+    var names = [];
+    allFormulaEntries().forEach(function (f) {
+      if (f.name && (v.prescriptionNote || '').indexOf(f.name) >= 0 && names.indexOf(f.name) < 0) names.push(f.name);
+    });
+    return names;
+  }
+  function archiveDateMatches(r) {
+    var date = r.visit.visitDate || '';
+    if (archiveState.dateMode === 'calendar' && archiveState.selectedDate) return date === archiveState.selectedDate;
+    if (archiveState.dateMode === 'range') {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(archiveState.startDate) && (!date || date < archiveState.startDate)) return false;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(archiveState.endDate) && (!date || date > archiveState.endDate)) return false;
+    }
+    return true;
+  }
+  function archiveKeywordMatches(r, q) {
+    if (!q) return true;
+    var v = r.visit, p = r.patient;
+    var values = [p.name, p.gender, p.note, p.address, v.visitDate, v.condition, v.treatment,
+      v.prescriptionNote, v.notes, diagnosisList(v).join('、'), chiefComplaint(v),
+      (v.herbs || []).map(function (h) { return h.name; }).join('、'), archiveFormulaNames(v).join('、')];
+    return values.join('\n').toLowerCase().indexOf(q) >= 0;
+  }
+  function archiveRegexEscape(s) { return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function archiveHighlight(text) {
+    var terms = detectTerms(text).filter(function (t, i, arr) {
+      return text.indexOf(t) >= 0 && arr.indexOf(t) === i;
+    }).sort(function (a, b) { return b.length - a.length; });
+    if (!terms.length) return esc(text);
+    var re = new RegExp(terms.map(archiveRegexEscape).join('|'), 'g');
+    var out = '', last = 0, m;
+    while ((m = re.exec(text))) {
+      out += esc(text.slice(last, m.index)) + '<span class="archive-term' + (isFavoriteTerm(m[0]) ? ' favorite-term' : '') + '" data-term="' + esc(m[0]) + '">' + esc(m[0]) + '</span>';
+      last = m.index + m[0].length;
+    }
+    return out + esc(text.slice(last));
+  }
+  function archiveSheet(r) {
+    var p = r.patient, v = r.visit;
+    var dateParts = String(v.visitDate || '').split('-');
+    var dateCN = dateParts.length === 3 ? dateParts[0] + '年' + Number(dateParts[1]) + '月' + Number(dateParts[2]) + '日' : (v.visitDate || '未填日期');
+    var herbs = (v.herbs || []).map(function (h) {
+      return h.name + (h.dose ? h.dose + 'g' : '') + (h.usage ? '（' + h.usage + '）' : '');
+    }).join('、');
+    var images = (v.noteImages || []).map(function (img, i) {
+      return '<img class="archive-note-image" src="' + esc(img.dataUrl) + '" data-archive-image="' + r.patient.id + '|' + v.id + '|' + i + '" alt="备注图片">';
+    }).join('');
+    return '<article class="case-sheet">' +
+      '<div class="case-topline"><span>' + esc(dateCN) + '</span><span class="case-top-actions">序号 <b>' + r.sequence + '</b>' +
+      '<button class="secondary small case-open-btn" data-archive-open="' + p.id + '|' + v.id + '">打开病例</button></span></div>' +
+      '<table class="case-table"><tbody>' +
+      '<tr><th>患者姓名</th><td>' + esc(p.name) + '</td><th>性别</th><td>' + esc(p.gender || '—') + '</td><th>年龄</th><td>' + esc(visitAgeText(p, v)) + '</td></tr>' +
+      '<tr><th>单位/住址</th><td colspan="3">' + esc(p.address || '—') + '</td><th>诊断</th><td>' + esc(diagnosisList(v).join('、') || '—') + '</td></tr>' +
+      '</tbody></table>' +
+      '<section class="case-record"><h3>病案记录：</h3><div class="case-condition">' + archiveHighlight(v.condition || '—') + '</div>' +
+      '<div class="case-clinical-lines">' +
+      (v.treatment ? '<p><b>治法：</b>' + esc(v.treatment) + '</p>' : '') +
+      (herbs ? '<p><b>方药：</b>' + esc(herbs) + '</p>' : '') +
+      (v.prescriptionNote ? '<p><b>方名 / 加减：</b>' + esc(v.prescriptionNote) + '</p>' : '') +
+      '</div></section>' +
+      '<section class="case-reflection"><h3>临证随笔及心得：</h3><div class="case-notes">' + esc(v.notes || '').replace(/\n/g, '<br>') + '</div>' +
+      (images ? '<div class="archive-note-images">' + images + '</div>' : '') +
+      '<div class="case-signatures"><span>指导老师__________</span><span>师承人员__________</span></div></section>' +
+      '</article>';
+  }
+  function bindArchiveAnnotations() {
+    Array.prototype.forEach.call(app.querySelectorAll('[data-archive-open]'), function (el) {
+      el.onclick = function () {
+        var parts = el.dataset.archiveOpen.split('|');
+        rememberArchivePosition();
+        location.hash = '#/visit/' + parts[0] + '/' + parts[1];
+      };
+    });
+    Array.prototype.forEach.call(app.querySelectorAll('.archive-term'), function (el) {
+      el.addEventListener('mouseenter', function () { showPop(el, el.dataset.term); });
+      el.addEventListener('mouseleave', scheduleHidePop);
+      el.addEventListener('click', function (e) { e.stopPropagation(); showPop(el, el.dataset.term); });
+    });
+    Array.prototype.forEach.call(app.querySelectorAll('[data-archive-image]'), function (el) {
+      el.onclick = function () {
+        var parts = el.dataset.archiveImage.split('|'), p = findPatient(parts[0]);
+        var v = p && findVisit(p, parts[1]), img = v && v.noteImages[Number(parts[2])];
+        if (!img) return;
+        var viewer = document.createElement('div');
+        viewer.className = 'image-viewer';
+        viewer.innerHTML = '<button class="secondary" aria-label="关闭">关闭</button><img src="' + esc(img.dataUrl) + '" alt="备注图片">';
+        document.body.appendChild(viewer);
+        viewer.onclick = function () { viewer.remove(); };
+      };
+    });
+  }
+  function updateArchiveDateButton() {
+    var btn = document.getElementById('archiveDateBtn');
+    if (!btn) return;
+    var label = '日期';
+    if (archiveState.dateMode === 'calendar' && archiveState.selectedDate) label = archiveState.selectedDate.slice(5);
+    if (archiveState.dateMode === 'range' && (archiveState.startDate || archiveState.endDate)) {
+      label = (archiveState.startDate ? archiveState.startDate.slice(5) : '…') + '～' + (archiveState.endDate ? archiveState.endDate.slice(5) : '…');
+    }
+    btn.textContent = label;
+    btn.classList.toggle('active', label !== '日期');
+    btn.title = label === '日期' ? '选择日期或时间段' : label;
+  }
+  function renderArchiveResults() {
+    var q = archiveState.q.trim().toLowerCase();
+    var all = archiveRecords();
+    var records = all.filter(function (r) { return archiveDateMatches(r) && archiveKeywordMatches(r, q); });
+    records.sort(function (a, b) {
+      return String(b.visit.visitDate || '').localeCompare(String(a.visit.visitDate || '')) || (b.visit.updatedAt || 0) - (a.visit.updatedAt || 0);
+    });
+    document.getElementById('archiveResults').innerHTML = records.length
+      ? '<div class="case-continuous">' + records.map(archiveSheet).join('') + '</div>'
+      : '<div class="empty">没有同时符合日期和关键字条件的就诊病例。</div>';
+    document.getElementById('archiveCount').textContent = records.length + '例';
+    updateArchiveDateButton();
+    bindArchiveAnnotations();
+  }
+  function ensureArchiveCalendarMonth() {
+    if (/^\d{4}-\d{2}$/.test(archiveState.calendarMonth)) return;
+    var dates = archiveRecords().map(function (r) { return r.visit.visitDate; }).filter(function (d) {
+      return /^\d{4}-\d{2}-\d{2}$/.test(d || '');
+    }).sort().reverse();
+    var base = archiveState.selectedDate || dates[0];
+    if (!base) {
+      var t = new Date();
+      base = t.getFullYear() + '-' + pad(t.getMonth() + 1) + '-' + pad(t.getDate());
+    }
+    archiveState.calendarMonth = base.slice(0, 7);
+  }
+  function renderArchiveDatePanel() {
+    var body = document.getElementById('archiveDateBody');
+    if (archiveState.dateMode === 'range') {
+      body.innerHTML = '<div class="archive-range-inputs"><label>开始日期<input type="text" inputmode="numeric" placeholder="YYYY-MM-DD" id="archiveStartDate" value="' + esc(archiveState.startDate) + '"></label>' +
+        '<span>至</span><label>结束日期<input type="text" inputmode="numeric" placeholder="YYYY-MM-DD" id="archiveEndDate" value="' + esc(archiveState.endDate) + '"></label></div>' +
+        '<div class="archive-date-actions"><button class="secondary small" id="clearArchiveDate">全部日期</button><span class="hint">可只填开始或结束日期</span></div>';
+      document.getElementById('archiveStartDate').addEventListener('input', function () {
+        archiveState.startDate = this.value;
+        renderArchiveResults();
+      });
+      document.getElementById('archiveEndDate').addEventListener('input', function () {
+        archiveState.endDate = this.value;
+        renderArchiveResults();
+      });
+    } else {
+      ensureArchiveCalendarMonth();
+      var parts = archiveState.calendarMonth.split('-').map(Number), year = parts[0], month = parts[1] - 1;
+      var counts = {};
+      archiveRecords().forEach(function (r) {
+        var d = r.visit.visitDate;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(d || '')) counts[d] = (counts[d] || 0) + 1;
+      });
+      var firstOffset = (new Date(year, month, 1).getDay() + 6) % 7;
+      var days = new Date(year, month + 1, 0).getDate();
+      var cells = '';
+      for (var blank = 0; blank < firstOffset; blank++) cells += '<span class="archive-day-empty"></span>';
+      for (var day = 1; day <= days; day++) {
+        var date = year + '-' + pad(month + 1) + '-' + pad(day), count = counts[date] || 0;
+        cells += '<button class="archive-day' + (count ? ' has-records' : '') + (archiveState.selectedDate === date ? ' selected' : '') + '"' +
+          (count ? ' data-archive-date="' + date + '" title="查看 ' + count + ' 次就诊"' : ' disabled title="此日没有病例"') +
+          '>' + day + (count ? '<small>' + count + '</small>' : '') + '</button>';
+      }
+      body.innerHTML = '<div class="archive-calendar-head"><button class="secondary small" data-archive-month="-1" aria-label="上个月">‹</button>' +
+        '<b>' + year + '年' + (month + 1) + '月</b><button class="secondary small" data-archive-month="1" aria-label="下个月">›</button></div>' +
+        '<div class="archive-calendar archive-weekdays">' + ['一', '二', '三', '四', '五', '六', '日'].map(function (d) { return '<span>' + d + '</span>'; }).join('') + '</div>' +
+        '<div class="archive-calendar">' + cells + '</div>' +
+        '<div class="archive-date-actions"><button class="secondary small" id="clearArchiveDate">全部日期</button><span class="hint">' +
+        (archiveState.selectedDate ? '已选 ' + archiveState.selectedDate : '亮点日期可点击，数字表示病例数') + '</span></div>';
+      Array.prototype.forEach.call(body.querySelectorAll('[data-archive-month]'), function (el) {
+        el.onclick = function () {
+          var next = new Date(year, month + Number(el.dataset.archiveMonth), 1);
+          archiveState.calendarMonth = next.getFullYear() + '-' + pad(next.getMonth() + 1);
+          renderArchiveDatePanel();
+        };
+      });
+      Array.prototype.forEach.call(body.querySelectorAll('[data-archive-date]'), function (el) {
+        el.onclick = function () {
+          archiveState.selectedDate = archiveState.selectedDate === el.dataset.archiveDate ? '' : el.dataset.archiveDate;
+          renderArchiveResults();
+          closeArchiveDatePicker();
+        };
+      });
+    }
+    document.getElementById('clearArchiveDate').onclick = function () {
+      archiveState.selectedDate = '';
+      archiveState.startDate = '';
+      archiveState.endDate = '';
+      renderArchiveDatePanel();
+      renderArchiveResults();
+    };
+  }
+  function closeArchiveDatePicker() {
+    Array.prototype.forEach.call(document.querySelectorAll('.archive-date-overlay'), function (el) { el.remove(); });
+  }
+  function openArchiveDatePicker() {
+    closeArchiveDatePicker();
+    var overlay = document.createElement('div');
+    overlay.className = 'archive-date-overlay';
+    overlay.innerHTML = '<div class="archive-date-modal"><div class="archive-date-modal-head"><div class="archive-date-tabs">' +
+      '<button class="secondary small' + (archiveState.dateMode === 'calendar' ? ' active' : '') + '" data-archive-date-mode="calendar">日历</button>' +
+      '<button class="secondary small' + (archiveState.dateMode === 'range' ? ' active' : '') + '" data-archive-date-mode="range">时间段</button></div>' +
+      '<button class="secondary small" id="closeArchiveDateBtn">关闭</button></div><div id="archiveDateBody"></div>' +
+      '<div class="archive-date-modal-footer"><button id="archiveDateDone">完成</button></div></div>';
+    document.body.appendChild(overlay);
+    Array.prototype.forEach.call(overlay.querySelectorAll('[data-archive-date-mode]'), function (el) {
+      el.onclick = function () {
+        archiveState.dateMode = el.dataset.archiveDateMode;
+        Array.prototype.forEach.call(overlay.querySelectorAll('[data-archive-date-mode]'), function (btn) {
+          btn.classList.toggle('active', btn.dataset.archiveDateMode === archiveState.dateMode);
+        });
+        renderArchiveDatePanel();
+        renderArchiveResults();
+      };
+    });
+    document.getElementById('closeArchiveDateBtn').onclick = closeArchiveDatePicker;
+    document.getElementById('archiveDateDone').onclick = closeArchiveDatePicker;
+    overlay.addEventListener('click', function (e) { if (e.target === overlay) closeArchiveDatePicker(); });
+    renderArchiveDatePanel();
+  }
+  function renderArchive() {
+    setHeader('完整病例', false);
+    setStatus('');
+    var restore = archiveNavigation.restore, scroll = archiveNavigation.scroll;
+    archiveNavigation.active = true;
+    archiveNavigation.restore = false;
+    app.innerHTML = '<div class="container archive-container">' +
+      '<div class="archive-controls"><button class="secondary small" id="archiveDateBtn">日期</button>' +
+      '<input type="search" id="archiveSearch" value="' + esc(archiveState.q) + '" placeholder="搜索病例" autocomplete="off">' +
+      '<span id="archiveCount"></span><button class="secondary small" id="resetArchiveFilters" title="清除筛选">×</button></div>' +
+      '<div id="archiveResults"></div></div>';
+    document.getElementById('archiveDateBtn').onclick = openArchiveDatePicker;
+    var archiveSearchTimer = null;
+    document.getElementById('archiveSearch').addEventListener('input', function () {
+      archiveState.q = this.value;
+      clearTimeout(archiveSearchTimer);
+      archiveSearchTimer = setTimeout(renderArchiveResults, 120);
+    });
+    document.getElementById('resetArchiveFilters').onclick = function () {
+      archiveState.selectedDate = '';
+      archiveState.startDate = '';
+      archiveState.endDate = '';
+      archiveState.q = '';
+      document.getElementById('archiveSearch').value = '';
+      renderArchiveResults();
+    };
+    renderArchiveResults();
+    if (restore) setTimeout(function () { window.scrollTo(0, scroll); }, 50);
   }
 
   // ---------- 视图：知识库 ----------
@@ -1871,7 +2927,7 @@
     setHeader('知识库', true, '#/');
     setStatus('');
 
-    var tabs = ['全部', '疾病', '证型', '舌脉', '中药', '方剂', '西医诊断', '西药', '检验', '症状', '对药', '我的添加'];
+    var tabs = ['全部', '疾病', '证型', '舌脉', '中药', '方剂', '西医诊断', '西药', '检验', '症状', '对药', '收藏', '我的添加'];
     app.innerHTML =
       '<div class="container">' +
       '<div class="toolbar"><input type="search" id="kbSearch" placeholder="如：高血压 / 舌红少苔 / 柴胡 / xcht" value="' + esc(kbState.q) + '"></div>' +
@@ -1904,7 +2960,9 @@
 
   // 卡片操作按钮：放在标题行右上角（不展开也能操作）；自定义删除即移除，内置删除为屏蔽（可用「添加我的知识」重新录入）
   function cardActions(type, name, customIdx) {
+    var favorite = isFavorite(type, name);
     return '<span class="kb-head-actions">' +
+      '<button class="secondary tiny kb-favorite-btn' + (favorite ? ' active' : '') + '" data-fav-type="' + type + '" data-fav-name="' + esc(name) + '">' + (favorite ? '已收藏' : '收藏') + '</button>' +
       '<button class="secondary tiny" data-edit-type="' + type + '" data-edit-name="' + esc(name) + '"' +
       (customIdx !== undefined && customIdx !== null ? ' data-edit-idx="' + customIdx + '"' : '') + '>编辑</button>' +
       '<button class="danger tiny" data-del-type="' + type + '" data-del-name="' + esc(name) + '"' +
@@ -1912,8 +2970,9 @@
   }
   // 折叠卡片：默认只显示标题行，点击展开详情
   function kbCard(type, name, summary, bodyHTML, customIdx) {
-    return '<div class="kb-card collapsed">' +
-      '<div class="kb-head"><span class="kb-htitle">' + esc(name) + '</span>' +
+    var pending = customIdx !== undefined && customIdx !== null && customKB[type][customIdx] && customKB[type][customIdx].pending;
+    return '<div class="kb-card collapsed' + (isFavorite(type, name) ? ' favorite' : '') + '">' +
+      '<div class="kb-head"><span class="kb-htitle">' + esc(name) + (pending ? '<span class="kb-pending">待补充</span>' : '') + '</span>' +
       (summary ? '<span class="kb-summary">' + esc(summary) + '</span>' : '') +
       cardActions(type, name, customIdx) +
       '<span class="kb-toggle">▸</span></div>' +
@@ -2037,7 +3096,7 @@
       });
     }
 
-    var showTypeHead = (tab === '全部' || tab === '我的添加');
+    var showTypeHead = (tab === '全部' || tab === '我的添加' || tab === '收藏');
     var TYPE_DEFS = [
       { tab: '疾病', label: '疾病（中医）', card: diseaseCard,
         builtins: function () {
@@ -2081,7 +3140,7 @@
         } },
       { tab: '中药', label: '中药', card: herbCard,
         builtins: function () {
-          return vis(HERBS, 'herbs').filter(function (h) {
+          return allHerbEntries().filter(function (h) {
             return matchPY(h.py, h.name) || (q && h.effect && h.effect.indexOf(q) >= 0);
           }).map(function (x) { return { x: x }; });
         },
@@ -2173,21 +3232,59 @@
     ];
 
     TYPE_DEFS.forEach(function (def) {
-      var includeBuiltin = (tab === '全部' || tab === def.tab);
-      var includeCustom = (tab === '全部' || tab === '我的添加');
+      var includeBuiltin = (tab === '全部' || tab === def.tab || tab === '收藏');
+      var includeCustom = (tab === '全部' || tab === '我的添加' || tab === '收藏');
       if (!includeBuiltin && !includeCustom) return;
       var entries = [];
       if (includeBuiltin) entries = entries.concat(def.builtins());
       if (includeCustom) entries = entries.concat(def.customs());
+      var type = { '疾病': 'diseases', '证型': 'syndromes', '舌脉': 'signs', '中药': 'herbs', '方剂': 'formulas', '西医诊断': 'western', '西药': 'drugs', '检验': 'labs', '症状': 'symptoms', '对药': 'pairs' }[def.tab];
+      var mergedEntries = [];
+      entries.forEach(function (entry) {
+        var key = normalizedEntryKey(type, entry.x);
+        var existing = mergedEntries.find(function (x) { return normalizedEntryKey(type, x.x) === key; });
+        if (existing) {
+          existing.x = mergeEntry(existing.x, entry.x);
+          if (entry.ci !== undefined) existing.ci = entry.ci;
+        } else {
+          mergedEntries.push({ x: entry.x, ci: entry.ci });
+        }
+      });
+      mergedEntries.forEach(function (entry) {
+        var key = normalizedEntryKey(type, entry.x);
+        customKB[type].forEach(function (custom, i) {
+          if (normalizedEntryKey(type, custom) === key) {
+            entry.x = mergeEntry(entry.x, custom);
+            entry.ci = i;
+          }
+        });
+      });
+      entries = mergedEntries;
+      if (tab === '收藏') entries = entries.filter(function (entry) {
+        return isFavorite(type, entryKey(type, entry.x));
+      });
       if (!entries.length) return;
       if (showTypeHead) out += '<div class="kb-type-head">' + def.label + '</div>';
       emitGroup(entries, def.card);
     });
 
     if (!total) {
-      out = '<div class="empty">' + (q ? '没有找到「' + esc(kbState.q) + '」相关内容<br>可点击上方「添加我的知识」把它录入你的知识库' : '输入关键词开始查询') + '</div>';
+      var emptyText = tab === '收藏' && !q ? '暂无收藏知识' : (q ? '没有找到「' + esc(kbState.q) + '」相关内容<br>可点击上方「添加我的知识」把它录入你的知识库' : '输入关键词开始查询');
+      out = '<div class="empty">' + emptyText + '</div>';
     }
     document.getElementById('kbResults').innerHTML = out;
+
+    Array.prototype.forEach.call(document.querySelectorAll('[data-fav-type]'), function (el) {
+      el.onclick = function (e) {
+        e.stopPropagation();
+        var favorite = toggleFavorite(el.dataset.favType, el.dataset.favName);
+        el.textContent = favorite ? '已收藏' : '收藏';
+        el.classList.toggle('active', favorite);
+        el.closest('.kb-card').classList.toggle('favorite', favorite);
+        toast(favorite ? '已收藏，病例中的该词条将显示金色高亮' : '已取消收藏');
+        if (!favorite && kbState.tab === '收藏') renderKBResults();
+      };
+    });
 
     // 卡片点击标题行展开/收起
     Array.prototype.forEach.call(document.querySelectorAll('.kb-card .kb-head'), function (el) {
@@ -2243,10 +3340,10 @@
   // ---------- 自定义知识（添加 / 编辑） ----------
   function renderCustomForm(presetType, presetObj, target) {
     var wrap = target && target.host ? target.host : document.getElementById('customFormWrap');
-    var editing = !!(presetObj && target);
+    var editing = !!(presetObj && target && !target.quickNew);
     var typeFields = {
       herbs: [['name', '药名*'], ['py', '拼音首字母（如 ch）'], ['parent', '母药（如 黄芪）'], ['processing', '炮制方式（如 盐炙）'], ['cat', '分类'], ['dosage', '常用剂量（如 10g）'], ['nature', '性味归经'], ['effect', '功效'], ['usage', '用法用量'], ['caution', '使用注意'], ['classic', '经典论述（选填）']],
-      formulas: [['name', '方名*'], ['py', '拼音首字母（如 xcht）'], ['cat', '分类'], ['composition', '组成及剂量（如：柴胡12g 黄芩9g……）'], ['effect', '功用'], ['indications', '主治'], ['source', '出处']],
+      formulas: [['name', '方名*'], ['py', '拼音首字母（如 xcht）'], ['cat', '分类'], ['composition', '组成及剂量（如：柴胡12g 黄芩9g……）'], ['effect', '功用'], ['indications', '主治'], ['classic', '证治机理'], ['source', '出处']],
       diseases: [['name', '病名*'], ['alias', '中医病名/别名'], ['note', '内容（证型、症状、方药等，自由记录）']],
       syndromes: [['name', '证型名*'], ['py', '拼音首字母'], ['cat', '分类'], ['symptoms', '证候表现'], ['tongue', '舌象'], ['pulse', '脉象'], ['treatment', '治法'], ['formulas', '代表方'], ['note', '辨证说明'], ['source', '出处']],
       signs: [['term', '舌象/脉象*'], ['category', '类别（舌象 或 脉象）'], ['indicates', '指向证候'], ['related', '说明'], ['formulas', '常考虑方']],
@@ -2254,7 +3351,7 @@
       drugs: [['name', '西药名*'], ['py', '拼音首字母（如 amxl）'], ['alias', '别名/商品名'], ['category', '类别（如 降压/降糖/抗生素）'], ['usage', '用途'], ['note', '注意事项']],
       labs: [['term', '指标名*'], ['alias', '别名（如 血氧）'], ['category', '类别（如 血液检查）'], ['normal', '正常范围'], ['meaning', '临床意义']],
       symptoms: [['term', '症状名*'], ['alias', '别名/口语说法（如 嗓子痛）'], ['meaning', '含义'], ['related', '常见证候方向']],
-      pairs: [['a', '第一味药*'], ['b', '第二味药*'], ['cat', '分类'], ['effect', '配伍说明'], ['source', '出处']]
+      pairs: [['a', '第一味药*'], ['b', '第二味药*'], ['cat', '分类'], ['effect', '配伍说明'], ['indications', '主治'], ['usage', '常用量'], ['classic', '配伍经验'], ['source', '出处']]
     };
     var typeNames = { herbs: '中药', formulas: '方剂', diseases: '疾病', syndromes: '证型', signs: '舌脉', western: '西医诊断', drugs: '西药', labs: '检验', symptoms: '症状', pairs: '对药' };
 
@@ -2293,12 +3390,20 @@
     if (target && target.host) wrap.classList.add('kb-inline-edit');
 
     function restoreResults() {
+      if (target && target.quick) {
+        target.overlay.remove();
+        var quickY = window.scrollY;
+        route();
+        requestAnimationFrame(function () { window.scrollTo(0, quickY); });
+        return;
+      }
       var y = window.scrollY;
       renderKBResults();
       requestAnimationFrame(function () { window.scrollTo(0, y); });
     }
     document.getElementById('ckCancel').onclick = function () {
-      if (target && target.host) restoreResults();
+      if (target && target.quick) target.overlay.remove();
+      else if (target && target.host) restoreResults();
       else wrap.innerHTML = '';
     };
     document.getElementById('ckSave').onclick = function () {
@@ -2312,6 +3417,7 @@
       if (type === 'pairs') hasName = !!(obj.a && obj.b);
       if (!hasName) { toast('请至少填写名称'); return; }
       if (type === 'diseases' && !obj.syndromes) obj.syndromes = [];
+      delete obj.pending;
 
       if (editing && target.customIdx !== undefined && target.customIdx !== null) {
         customKB[type][target.customIdx] = obj;
@@ -2332,9 +3438,12 @@
       TERM_INDEX = null;
       TREAT_INDEX = null;
       wrap.innerHTML = '';
-      kbState.tab = editing ? kbState.tab : '我的添加';
-      if (editing) restoreResults();
-      else renderKB();
+      if (target && target.quick) restoreResults();
+      else {
+        kbState.tab = editing ? kbState.tab : '我的添加';
+        if (editing) restoreResults();
+        else renderKB();
+      }
       toast('已保存');
     };
   }
@@ -2343,10 +3452,11 @@
   function exportData() {
     var data = {
       app: 'tcm-clinic-notes',
-      version: 2,
+      version: 3,
       exportedAt: new Date().toISOString(),
       patients: patients,
       customKB: customKB,
+      favoriteKB: favoriteKB,
       groups: groupRegistry
     };
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
@@ -2358,11 +3468,12 @@
     URL.revokeObjectURL(a.href);
   }
 
-  // 同人识别：姓名相同 + 性别不冲突 + 年龄差 ≤2 岁（兼容年龄随时间变化和录入误差）
+  // 同人识别：优先使用出生日期；缺少生日时以姓名、性别和动态年龄辅助判断
   function samePerson(a, b) {
     if (!a.name || a.name.trim() !== (b.name || '').trim()) return false;
     if (a.gender && b.gender && a.gender !== b.gender) return false;
-    var ageA = parseFloat(a.age), ageB = parseFloat(b.age);
+    if (a.birthDate && b.birthDate && !a.birthDateApprox && !b.birthDateApprox) return a.birthDate === b.birthDate;
+    var ageA = parseFloat(displayAge(a)), ageB = parseFloat(displayAge(b));
     if (!isNaN(ageA) && !isNaN(ageB) && Math.abs(ageA - ageB) > 2) return false;
     return true;
   }
@@ -2401,14 +3512,18 @@
           if (!p.id || !p.name) { return; }
           var totalV = (Array.isArray(p.visits) ? p.visits : []).length;
           p.visits = (Array.isArray(p.visits) ? p.visits : []).map(migrateVisit);
+          ensureApproximateBirthDate(p);
           p.folders = Array.isArray(p.folders) ? p.folders : (p.folder ? [p.folder] : []);
-          // 先按 id 精确匹配，再按 姓名+性别+年龄(±2岁) 匹配
+          // 先按 id 精确匹配，再按姓名、性别、生日或动态年龄匹配
           var target = findPatient(p.id);
           if (!target) {
             target = patients.find(function (x) { return samePerson(x, p); }) || null;
           }
           if (target) {
             var added = mergeVisits(target, p.visits);
+            ['birthDate', 'birthDateApprox', 'age', 'gender', 'note', 'address'].forEach(function (field) {
+              if (!target[field] && p[field]) target[field] = p[field];
+            });
             // 分组合并（并集）
             patientFolders(p).forEach(function (f) { addToGroup(target, f); });
             if (added > 0) { mergedP++; addedV += added; }
@@ -2419,18 +3534,36 @@
             addedV += totalV;
           }
         });
-        var addKB = 0;
+        var addKB = 0, updatedKB = 0;
+        if (Array.isArray(data.favoriteKB)) {
+          data.favoriteKB.forEach(function (key) {
+            if (typeof key === 'string' && favoriteKB.indexOf(key) < 0) favoriteKB.push(key);
+          });
+          localStorage.setItem(LS_KB_FAVORITES, JSON.stringify(favoriteKB));
+        }
         if (data.customKB) {
           ['herbs', 'formulas', 'diseases', 'syndromes', 'signs', 'western', 'drugs', 'labs', 'symptoms', 'pairs'].forEach(function (k) {
             (data.customKB[k] || []).forEach(function (item) {
-              var dup = (customKB[k] || []).some(function (x) { return entryKey(k, x) === entryKey(k, item); });
-              if (!dup) { customKB[k].push(item); addKB++; }
+              var found = -1;
+              customKB[k].forEach(function (x, i) {
+                if (normalizedEntryKey(k, x) === normalizedEntryKey(k, item)) found = i;
+              });
+              if (found >= 0) {
+                customKB[k][found] = mergeEntry(customKB[k][found], item);
+                updatedKB++;
+              } else {
+                customKB[k].push(item);
+                addKB++;
+              }
             });
+            customKB[k] = mergeKB([customKB[k]], k);
           });
           (data.customKB.suppress || []).forEach(function (s) {
             if (customKB.suppress.indexOf(s) < 0) customKB.suppress.push(s);
           });
         }
+        TERM_INDEX = null;
+        TREAT_INDEX = null;
         // 分组注册表合并
         (data.groups || []).forEach(function (g) {
           if (groupRegistry.indexOf(g) < 0) groupRegistry.push(g);
@@ -2440,7 +3573,8 @@
         persistKB();
         uiAlert('导入完成：\n· 新建患者 ' + newP + ' 人\n· 合并到已有患者 ' + mergedP + ' 人（新增就诊 ' + addedV + ' 条）' +
           (skippedV ? '\n· 跳过已存在的就诊记录 ' + skippedV + ' 条' : '') +
-          (addKB ? '\n· 新增自定义知识 ' + addKB + ' 条' : ''));
+          (addKB ? '\n· 新增自定义知识 ' + addKB + ' 条' : '') +
+          (updatedKB ? '\n· 合并更新自定义知识 ' + updatedKB + ' 条' : ''));
         route();
       } catch (err) {
         uiAlert('导入失败：文件格式不正确');
@@ -2452,14 +3586,22 @@
 
   // ---------- 路由 ----------
   function route() {
+    Array.prototype.forEach.call(document.querySelectorAll('.herb-drag-clone, .archive-date-overlay'), function (el) { el.remove(); });
     hidePop();
     var h = location.hash || '#/';
+    if (h.indexOf('#/archive') !== 0 && archiveNavigation.active) {
+      archiveNavigation.restore = true;
+      archiveNavigation.active = false;
+    }
     var m;
+    var restoreArchivePosition = h.indexOf('#/archive') === 0 && archiveNavigation.restore;
     try {
       if ((m = h.match(/^#\/visit\/([^/]+)\/([^/]+)/))) {
         renderVisitEditor(m[1], m[2]);
       } else if ((m = h.match(/^#\/patient\/([^/]+)/))) {
         renderPatient(m[1]);
+      } else if (h.indexOf('#/archive') === 0) {
+        renderArchive();
       } else if (h.indexOf('#/kb') === 0) {
         renderKB();
       } else if (h.indexOf('#/data') === 0) {
@@ -2471,9 +3613,10 @@
       if (window.console && console.error) console.error(err);
       setStatus('页面出错了：' + err.message + '（请截图告诉我）');
     }
-    window.scrollTo(0, 0);
+    if (!restoreArchivePosition) window.scrollTo(0, 0);
   }
 
+  window.addEventListener('pagehide', persist);
   window.addEventListener('hashchange', route);
   route();
 })();
