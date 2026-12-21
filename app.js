@@ -944,9 +944,13 @@
       '<div class="data-row mt16">' +
       '<button class="secondary" id="exportBtn">导出数据</button>' +
       '<button class="secondary" id="importBtn">导入数据</button>' +
+      '<button class="secondary" id="integrationSettingsBtn">自动云同步</button>' +
       '<input type="file" id="importFile" accept=".json,application/json" class="hidden">' +
       '</div></div></div>';
     document.getElementById('exportBtn').onclick = exportData;
+    document.getElementById('integrationSettingsBtn').onclick = function () {
+      if (window.TCMFeatures) window.TCMFeatures.openSettings();
+    };
     document.getElementById('importBtn').onclick = function () {
       document.getElementById('importFile').click();
     };
@@ -1240,7 +1244,6 @@
     location.hash = '#/visit/' + p.id + '/' + v.id;
     route(); // 兜底：防止个别浏览器 hashchange 不及时
   }
-
   // ---------- 视图：患者详情 ----------
   function renderPatient(pid) {
     var p = findPatient(pid);
@@ -3449,8 +3452,8 @@
   }
 
   // ---------- 导出 / 导入 ----------
-  function exportData() {
-    var data = {
+  function makeBackupData() {
+    return {
       app: 'tcm-clinic-notes',
       version: 3,
       exportedAt: new Date().toISOString(),
@@ -3459,6 +3462,9 @@
       favoriteKB: favoriteKB,
       groups: groupRegistry
     };
+  }
+  function exportData() {
+    var data = makeBackupData();
     var blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     var a = document.createElement('a');
     var t = new Date();
@@ -3489,92 +3495,92 @@
   function mergeVisits(target, incoming) {
     var added = 0;
     (incoming || []).forEach(function (nv) {
-      var exists = target.visits.some(function (ov) { return sameVisit(ov, nv); });
-      if (!exists) {
+      var index = -1;
+      target.visits.forEach(function (ov, i) { if (sameVisit(ov, nv)) index = i; });
+      if (index < 0) {
         if (!nv.id) nv.id = uid();
         target.visits.push(nv);
         added++;
+      } else if ((nv.updatedAt || 0) > (target.visits[index].updatedAt || 0)) {
+        target.visits[index] = nv;
       }
     });
     return added;
   }
 
+  function mergeBackupData(data) {
+    if (!data || !Array.isArray(data.patients)) throw new Error('bad');
+    var stats = { newP: 0, mergedP: 0, addedV: 0, skippedV: 0, addKB: 0, updatedKB: 0 };
+    data.patients.forEach(function (p) {
+      if (!p.id || !p.name) { return; }
+      var totalV = (Array.isArray(p.visits) ? p.visits : []).length;
+      p.visits = (Array.isArray(p.visits) ? p.visits : []).map(migrateVisit);
+      ensureApproximateBirthDate(p);
+      p.folders = Array.isArray(p.folders) ? p.folders : (p.folder ? [p.folder] : []);
+      var target = findPatient(p.id);
+      if (!target) target = patients.find(function (x) { return samePerson(x, p); }) || null;
+      if (target) {
+        var added = mergeVisits(target, p.visits);
+        ['birthDate', 'birthDateApprox', 'age', 'gender', 'note', 'address'].forEach(function (field) {
+          if (!target[field] && p[field]) target[field] = p[field];
+        });
+        patientFolders(p).forEach(function (f) { addToGroup(target, f); });
+        if (added > 0) { stats.mergedP++; stats.addedV += added; }
+        stats.skippedV += totalV - added;
+      } else {
+        patients.push(p);
+        stats.newP++;
+        stats.addedV += totalV;
+      }
+    });
+    if (Array.isArray(data.favoriteKB)) {
+      data.favoriteKB.forEach(function (key) {
+        if (typeof key === 'string' && favoriteKB.indexOf(key) < 0) favoriteKB.push(key);
+      });
+      localStorage.setItem(LS_KB_FAVORITES, JSON.stringify(favoriteKB));
+    }
+    if (data.customKB) {
+      ['herbs', 'formulas', 'diseases', 'syndromes', 'signs', 'western', 'drugs', 'labs', 'symptoms', 'pairs'].forEach(function (k) {
+        (data.customKB[k] || []).forEach(function (item) {
+          var found = -1;
+          customKB[k].forEach(function (x, i) {
+            if (normalizedEntryKey(k, x) === normalizedEntryKey(k, item)) found = i;
+          });
+          if (found >= 0) {
+            customKB[k][found] = mergeEntry(customKB[k][found], item);
+            stats.updatedKB++;
+          } else {
+            customKB[k].push(item);
+            stats.addKB++;
+          }
+        });
+        customKB[k] = mergeKB([customKB[k]], k);
+      });
+      (data.customKB.suppress || []).forEach(function (s) {
+        if (customKB.suppress.indexOf(s) < 0) customKB.suppress.push(s);
+      });
+    }
+    TERM_INDEX = null;
+    TREAT_INDEX = null;
+    (data.groups || []).forEach(function (g) {
+      if (groupRegistry.indexOf(g) < 0) groupRegistry.push(g);
+    });
+    persistGroups();
+    persist();
+    persistKB();
+    return stats;
+  }
   function importData(e) {
     var file = e.target.files[0];
     if (!file) return;
     var reader = new FileReader();
     reader.onload = function () {
       try {
-        var data = JSON.parse(reader.result);
-        if (!data || !Array.isArray(data.patients)) throw new Error('bad');
-        var newP = 0, mergedP = 0, addedV = 0, skippedV = 0;
-        data.patients.forEach(function (p) {
-          if (!p.id || !p.name) { return; }
-          var totalV = (Array.isArray(p.visits) ? p.visits : []).length;
-          p.visits = (Array.isArray(p.visits) ? p.visits : []).map(migrateVisit);
-          ensureApproximateBirthDate(p);
-          p.folders = Array.isArray(p.folders) ? p.folders : (p.folder ? [p.folder] : []);
-          // 先按 id 精确匹配，再按姓名、性别、生日或动态年龄匹配
-          var target = findPatient(p.id);
-          if (!target) {
-            target = patients.find(function (x) { return samePerson(x, p); }) || null;
-          }
-          if (target) {
-            var added = mergeVisits(target, p.visits);
-            ['birthDate', 'birthDateApprox', 'age', 'gender', 'note', 'address'].forEach(function (field) {
-              if (!target[field] && p[field]) target[field] = p[field];
-            });
-            // 分组合并（并集）
-            patientFolders(p).forEach(function (f) { addToGroup(target, f); });
-            if (added > 0) { mergedP++; addedV += added; }
-            skippedV += totalV - added;
-          } else {
-            patients.push(p);
-            newP++;
-            addedV += totalV;
-          }
-        });
-        var addKB = 0, updatedKB = 0;
-        if (Array.isArray(data.favoriteKB)) {
-          data.favoriteKB.forEach(function (key) {
-            if (typeof key === 'string' && favoriteKB.indexOf(key) < 0) favoriteKB.push(key);
-          });
-          localStorage.setItem(LS_KB_FAVORITES, JSON.stringify(favoriteKB));
-        }
-        if (data.customKB) {
-          ['herbs', 'formulas', 'diseases', 'syndromes', 'signs', 'western', 'drugs', 'labs', 'symptoms', 'pairs'].forEach(function (k) {
-            (data.customKB[k] || []).forEach(function (item) {
-              var found = -1;
-              customKB[k].forEach(function (x, i) {
-                if (normalizedEntryKey(k, x) === normalizedEntryKey(k, item)) found = i;
-              });
-              if (found >= 0) {
-                customKB[k][found] = mergeEntry(customKB[k][found], item);
-                updatedKB++;
-              } else {
-                customKB[k].push(item);
-                addKB++;
-              }
-            });
-            customKB[k] = mergeKB([customKB[k]], k);
-          });
-          (data.customKB.suppress || []).forEach(function (s) {
-            if (customKB.suppress.indexOf(s) < 0) customKB.suppress.push(s);
-          });
-        }
-        TERM_INDEX = null;
-        TREAT_INDEX = null;
-        // 分组注册表合并
-        (data.groups || []).forEach(function (g) {
-          if (groupRegistry.indexOf(g) < 0) groupRegistry.push(g);
-        });
-        persistGroups();
-        persist();
-        persistKB();
-        uiAlert('导入完成：\n· 新建患者 ' + newP + ' 人\n· 合并到已有患者 ' + mergedP + ' 人（新增就诊 ' + addedV + ' 条）' +
-          (skippedV ? '\n· 跳过已存在的就诊记录 ' + skippedV + ' 条' : '') +
-          (addKB ? '\n· 新增自定义知识 ' + addKB + ' 条' : '') +
-          (updatedKB ? '\n· 合并更新自定义知识 ' + updatedKB + ' 条' : ''));
+        var stats = mergeBackupData(JSON.parse(reader.result));
+        uiAlert('导入完成：\n· 新建患者 ' + stats.newP + ' 人\n· 合并到已有患者 ' + stats.mergedP + ' 人（新增就诊 ' + stats.addedV + ' 条）' +
+          (stats.skippedV ? '\n· 跳过已存在的就诊记录 ' + stats.skippedV + ' 条' : '') +
+          (stats.addKB ? '\n· 新增自定义知识 ' + stats.addKB + ' 条' : '') +
+          (stats.updatedKB ? '\n· 合并更新自定义知识 ' + stats.updatedKB + ' 条' : ''));
         route();
       } catch (err) {
         uiAlert('导入失败：文件格式不正确');
@@ -3583,6 +3589,19 @@
     };
     reader.readAsText(file);
   }
+
+  window.TCMApp = {
+    getPatient: findPatient,
+    makeBackupData: makeBackupData,
+    mergeBackupData: mergeBackupData,
+    persist: persist,
+    allHerbEntries: allHerbEntries,
+    allFormulaEntries: allFormulaEntries,
+    findHerb: findHerb,
+    herbUsage: herbUsage,
+    toast: toast,
+    route: route
+  };
 
   // ---------- 路由 ----------
   function route() {
